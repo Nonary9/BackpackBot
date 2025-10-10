@@ -429,16 +429,40 @@ app.delete("/api/configs/:botId", async (req, res) => {
 
     Logger.info(`🗑️ [API] Removendo bot ${botIdNum}...`);
 
-    // Remove a configuração
-    await ConfigManagerSQLite.removeBotConfigById(botIdNum);
+    // Verifica se o bot existe antes de tentar remover
+    const existingBot = await ConfigManagerSQLite.getBotConfigById(botIdNum);
+    if (!existingBot) {
+      return res.status(404).json({
+        success: false,
+        error: `Bot ${botIdNum} não encontrado`,
+      });
+    }
 
-    res.json({
-      success: true,
-      message: `Bot ${botIdNum} removido com sucesso`,
-      timestamp: new Date().toISOString(),
-    });
+    // Remove apenas o bot (sem ordens/posições por enquanto - simplificado)
+    const result = await dbService.run(
+      "DELETE FROM bot_configs WHERE botId = ?",
+      [botIdNum]
+    );
+
+    if (result.changes > 0) {
+      Logger.info(`✅ [API] Bot ${botIdNum} removido com sucesso`);
+      ConfigManagerSQLite.invalidateCache();
+
+      res.json({
+        success: true,
+        message: `Bot ${botIdNum} removido com sucesso`,
+        timestamp: new Date().toISOString(),
+      });
+    } else {
+      Logger.warn(`⚠️ [API] Bot ${botIdNum} não foi removido`);
+      res.status(404).json({
+        success: false,
+        error: `Bot ${botIdNum} não pôde ser removido`,
+      });
+    }
   } catch (error) {
     Logger.error(`❌ [API] Erro ao remover bot:`, error.message);
+    Logger.error(error.stack);
     res.status(500).json({
       success: false,
       error: error.message,
