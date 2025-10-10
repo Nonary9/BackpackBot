@@ -11,7 +11,7 @@ const API_BASE_URL =
 interface BotConfig {
   id?: number;
   botName: string;
-  strategyName: string;
+  strategyName?: string;
   apiKey: string;
   apiSecret: string;
   capitalPercentage: number;
@@ -74,11 +74,11 @@ export const DashboardPage: React.FC = () => {
   };
 
   const handleConfigSave = async (config: BotConfig) => {
+    const isEditing = editingBot !== null;
+
     try {
       setCreating(true);
       setError(null);
-
-      const isEditing = editingBot !== null;
 
       // Preparar dados para envio
       const botData = {
