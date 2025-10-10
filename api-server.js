@@ -25,6 +25,14 @@ const Account = (
     `file://${join(backbotDir, "src/Backpack/Authenticated/Account.js")}`
   )
 ).default;
+const ConfigManagerSQLite = (
+  await import(
+    `file://${join(backbotDir, "src/Config/ConfigManagerSQLite.js")}`
+  )
+).default;
+const DatabaseService = (
+  await import(`file://${join(backbotDir, "src/Services/DatabaseService.js")}`)
+).default;
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -36,6 +44,13 @@ app.use(express.json());
 // Log de inicialização
 Logger.info(`🚀 [API] Iniciando servidor API na porta ${PORT}`);
 Logger.info(`📁 [API] Diretório backbot: ${backbotDir}`);
+
+// Inicializar banco de dados (igual ao backbot original)
+Logger.info(`🔧 [API] Inicializando banco de dados...`);
+const dbService = new DatabaseService();
+await dbService.init();
+ConfigManagerSQLite.initialize(dbService);
+Logger.info(`✅ [API] Banco de dados inicializado com sucesso`);
 
 // =====================================================
 // ROTAS
@@ -273,6 +288,254 @@ app.get("/api/tokens/available", async (req, res) => {
   }
 });
 
+// GET /api/configs - Lista configurações de bots
+app.get("/api/configs", async (req, res) => {
+  try {
+    Logger.info(`📋 [API] Listando configurações de bots...`);
+
+    const configs = await ConfigManagerSQLite.loadConfigs();
+
+    res.json({
+      success: true,
+      data: configs,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    Logger.error(`❌ [API] Erro ao listar configs:`, error.message);
+    res.status(500).json({
+      success: false,
+      error: "Erro ao carregar configurações",
+    });
+  }
+});
+
+// POST /api/configs - Cria nova configuração
+app.post("/api/configs", async (req, res) => {
+  try {
+    const { strategyName, config } = req.body;
+
+    if (!config || !config.botName) {
+      return res.status(400).json({
+        success: false,
+        error: "Nome do bot é obrigatório",
+      });
+    }
+
+    Logger.info(`➕ [API] Criando novo bot: ${config.botName}`);
+    Logger.debug(`🔍 [DEBUG] Config recebida:`, config);
+
+    // Criar configuração padrão primeiro e depois mesclar com os dados do usuário
+    const defaultConfig = await ConfigManagerSQLite.createDefaultConfig(
+      strategyName || "DEFAULT"
+    );
+
+    const mergedConfig = {
+      ...defaultConfig,
+      ...config,
+      strategyName: strategyName || "DEFAULT",
+      // Garantir que o enabled seja false por padrão
+      enabled: config.enabled !== undefined ? config.enabled : false,
+      status: "stopped", // Status inicial
+    };
+
+    Logger.debug(`🔍 [DEBUG] Config mesclada:`, mergedConfig);
+
+    const botId = await ConfigManagerSQLite.addBotConfig(mergedConfig);
+
+    // Verificar o que foi salvo no banco
+    const savedConfig = await ConfigManagerSQLite.getBotConfigById(botId);
+    Logger.info(
+      `✅ [API] Bot ${config.botName} criado com ID ${botId}, status: ${savedConfig?.enabled}`
+    );
+
+    res.json({
+      success: true,
+      message: `Bot ${config.botName} criado com sucesso`,
+      botId,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    Logger.error(`❌ [API] Erro ao criar bot:`, error.message);
+    res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+// PUT /api/configs/:botId - Atualiza configuração
+app.put("/api/configs/:botId", async (req, res) => {
+  try {
+    const { botId } = req.params;
+    const { strategyName, config } = req.body;
+    const botIdNum = parseInt(botId);
+
+    if (isNaN(botIdNum)) {
+      return res.status(400).json({
+        success: false,
+        error: "ID do bot deve ser um número válido",
+      });
+    }
+
+    Logger.info(`✏️ [API] Atualizando bot ${botIdNum}...`);
+
+    // Verifica se o bot existe
+    const existingConfig = await ConfigManagerSQLite.getBotConfigById(botIdNum);
+    if (!existingConfig) {
+      return res.status(404).json({
+        success: false,
+        error: `Bot com ID ${botIdNum} não encontrado`,
+      });
+    }
+
+    // Prepara os dados para atualização
+    const updatedConfig = {
+      ...existingConfig,
+      ...config,
+      id: botIdNum,
+      strategyName: strategyName || existingConfig.strategyName,
+    };
+
+    // Atualiza a configuração
+    await ConfigManagerSQLite.updateBotConfigById(botIdNum, updatedConfig);
+
+    res.json({
+      success: true,
+      message: `Bot ${botIdNum} atualizado com sucesso`,
+      botId: botIdNum,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    Logger.error(`❌ [API] Erro ao atualizar bot:`, error.message);
+    res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+// DELETE /api/configs/:botId - Remove configuração
+app.delete("/api/configs/:botId", async (req, res) => {
+  try {
+    const { botId } = req.params;
+    const botIdNum = parseInt(botId);
+
+    if (isNaN(botIdNum)) {
+      return res.status(400).json({
+        success: false,
+        error: "ID do bot deve ser um número válido",
+      });
+    }
+
+    Logger.info(`🗑️ [API] Removendo bot ${botIdNum}...`);
+
+    // Remove a configuração
+    await ConfigManagerSQLite.removeBotConfigById(botIdNum);
+
+    res.json({
+      success: true,
+      message: `Bot ${botIdNum} removido com sucesso`,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    Logger.error(`❌ [API] Erro ao remover bot:`, error.message);
+    res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+// POST /api/bot/start - Inicia um bot
+app.post("/api/bot/start", async (req, res) => {
+  try {
+    const { botId } = req.body;
+
+    if (!botId) {
+      return res.status(400).json({
+        success: false,
+        error: "ID do bot é obrigatório",
+      });
+    }
+
+    Logger.info(`🚀 [API] Iniciando bot ${botId}...`);
+
+    // Busca a configuração do bot
+    const botConfig = await ConfigManagerSQLite.getBotConfigById(botId);
+
+    if (!botConfig) {
+      return res.status(404).json({
+        success: false,
+        error: `Bot ${botId} não encontrado`,
+      });
+    }
+
+    // Atualiza o status do bot
+    await ConfigManagerSQLite.updateBotConfigById(botId, {
+      ...botConfig,
+      status: "running",
+      enabled: true,
+    });
+
+    res.json({
+      success: true,
+      message: `Bot ${botId} iniciado com sucesso`,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    Logger.error(`❌ [API] Erro ao iniciar bot:`, error.message);
+    res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+// POST /api/bot/stop - Para um bot
+app.post("/api/bot/stop", async (req, res) => {
+  try {
+    const { botId } = req.body;
+
+    if (!botId) {
+      return res.status(400).json({
+        success: false,
+        error: "ID do bot é obrigatório",
+      });
+    }
+
+    Logger.info(`🛑 [API] Parando bot ${botId}...`);
+
+    // Busca a configuração do bot
+    const botConfig = await ConfigManagerSQLite.getBotConfigById(botId);
+
+    if (!botConfig) {
+      return res.status(404).json({
+        success: false,
+        error: `Bot ${botId} não encontrado`,
+      });
+    }
+
+    // Atualiza o status do bot
+    await ConfigManagerSQLite.updateBotConfigById(botId, {
+      ...botConfig,
+      status: "stopped",
+      enabled: false,
+    });
+
+    res.json({
+      success: true,
+      message: `Bot ${botId} parado com sucesso`,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    Logger.error(`❌ [API] Erro ao parar bot:`, error.message);
+    res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
 // =====================================================
 // INICIALIZAÇÃO
 // =====================================================
@@ -281,7 +544,13 @@ app.listen(PORT, () => {
   Logger.info(`✅ [API] Servidor rodando na porta ${PORT}`);
   Logger.info(`🌐 [API] API disponível em http://localhost:${PORT}`);
   Logger.info(`🔗 [API] Endpoints:`);
-  Logger.info(`   - GET  /api/test`);
-  Logger.info(`   - POST /api/validate-credentials`);
-  Logger.info(`   - GET  /api/tokens/available`);
+  Logger.info(`   - GET    /api/test`);
+  Logger.info(`   - POST   /api/validate-credentials`);
+  Logger.info(`   - GET    /api/tokens/available`);
+  Logger.info(`   - GET    /api/configs`);
+  Logger.info(`   - POST   /api/configs`);
+  Logger.info(`   - PUT    /api/configs/:botId`);
+  Logger.info(`   - DELETE /api/configs/:botId`);
+  Logger.info(`   - POST   /api/bot/start`);
+  Logger.info(`   - POST   /api/bot/stop`);
 });
