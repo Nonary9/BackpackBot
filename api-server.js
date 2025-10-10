@@ -102,49 +102,74 @@ app.post("/api/validate-credentials", async (req, res) => {
       });
     }
 
-    // Testar conectividade com a API da Backpack
+    // Testar conectividade com a API da Backpack (igual ao backbot original)
     try {
       Logger.info(`🔑 [VALIDATE] Testando credenciais...`);
 
-      const accountData = await Account.getAccount(null, apiKey, apiSecret);
+      // Importar Capital também
+      const Capital = (
+        await import(
+          `file://${join(backbotDir, "src/Backpack/Authenticated/Capital.js")}`
+        )
+      ).default;
 
-      if (accountData && accountData.account) {
+      // Buscar Account e Collateral em paralelo (como no backbot original)
+      const [accountData, collateralData] = await Promise.all([
+        Account.getAccount(null, apiKey, apiSecret),
+        Capital.getCollateral(null, apiKey, apiSecret),
+      ]);
+
+      // Validar usando leverageLimit (como no backbot original)
+      if (accountData && accountData.leverageLimit && collateralData) {
         Logger.info(
-          `✅ [VALIDATE] Credenciais válidas para conta: ${accountData.account}`
+          `✅ [VALIDATE] Credenciais válidas! Leverage: ${accountData.leverageLimit}, Equity: ${collateralData.netEquityAvailable}`
         );
 
         res.json({
           success: true,
           message: "Credenciais válidas!",
-          account: accountData.account,
+          account: {
+            exchangeName: "Backpack Account",
+            leverageLimit: accountData.leverageLimit,
+            futuresMakerFee: accountData.futuresMakerFee,
+            futuresTakerFee: accountData.futuresTakerFee,
+            netEquityAvailable: collateralData.netEquityAvailable,
+            totalEquity: collateralData.totalEquity,
+          },
           timestamp: new Date().toISOString(),
         });
       } else {
         Logger.warn(`❌ [VALIDATE] Resposta inválida da API`);
-        res.status(400).json({
+        res.status(401).json({
           success: false,
-          error: "Resposta inválida da API da Backpack",
+          error: "Credenciais inválidas",
         });
       }
     } catch (apiError) {
       Logger.error(`❌ [VALIDATE] Erro na API da Backpack:`, apiError.message);
+      Logger.error(`❌ [VALIDATE] Detalhes do erro:`, apiError);
+
+      // Verificar o tipo de erro específico
+      const errorResponse = apiError.response?.data;
+      let errorMessage = "Erro ao validar credenciais";
 
       if (apiError.message?.includes("Invalid API key")) {
-        res.status(400).json({
-          success: false,
-          error: "API Key inválida",
-        });
+        errorMessage = "API Key inválida";
       } else if (apiError.message?.includes("Invalid signature")) {
-        res.status(400).json({
-          success: false,
-          error: "API Secret inválida",
-        });
-      } else {
-        res.status(400).json({
-          success: false,
-          error: `Erro na API: ${apiError.message}`,
-        });
+        errorMessage = "API Secret inválida ou assinatura incorreta";
+      } else if (errorResponse?.code === "RESOURCE_NOT_FOUND") {
+        errorMessage =
+          "Conta não encontrada. Verifique se suas API Keys são de PRODUÇÃO (não testnet) e se a conta está ativa.";
+      } else if (errorResponse?.message) {
+        errorMessage = `Erro da Backpack: ${errorResponse.message}`;
+      } else if (apiError.message) {
+        errorMessage = `Erro na API: ${apiError.message}`;
       }
+
+      res.status(400).json({
+        success: false,
+        error: errorMessage,
+      });
     }
   } catch (error) {
     Logger.error(`❌ [VALIDATE] Erro interno:`, error.message);
