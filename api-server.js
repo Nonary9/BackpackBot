@@ -34,6 +34,315 @@ const DatabaseService = (
   await import(`file://${join(backbotDir, "src/Services/DatabaseService.js")}`)
 ).default;
 
+// =====================================================
+// SISTEMA DE EXECUÇÃO DE BOTS
+// =====================================================
+
+class BotRunner {
+  constructor(botConfig, markets) {
+    this.botId = botConfig.id;
+    this.config = botConfig;
+    this.markets = markets;
+    this.isRunning = false;
+    this.intervals = new Map(); // Map<symbol, timeoutId>
+  }
+
+  async start() {
+    if (this.isRunning) {
+      Logger.warn(`⚠️ [BOT-${this.botId}] Bot já está rodando`);
+      return;
+    }
+
+    this.isRunning = true;
+    Logger.info(
+      `🚀 [BOT-${this.botId}] Iniciando bot "${this.config.botName}" - Timeframe: ${this.config.timeframe}`
+    );
+    Logger.info(
+      `🪙 [BOT-${this.botId}] Tokens: ${this.config.authorizedTokens.join(
+        ", "
+      )}`
+    );
+
+    // Para cada token autorizado, inicia monitoramento
+    for (const symbol of this.config.authorizedTokens) {
+      await this.startTokenMonitoring(symbol);
+    }
+  }
+
+  async startTokenMonitoring(symbol) {
+    Logger.info(
+      `👀 [BOT-${this.botId}] Monitorando ${symbol} (${this.config.timeframe})`
+    );
+
+    // Processar imediatamente o primeiro candle
+    await this.checkAndProcessCandle(symbol);
+
+    // Depois agenda os próximos
+    this.scheduleNextCandle(symbol);
+  }
+
+  async scheduleNextCandle(symbol) {
+    if (!this.isRunning) return;
+
+    try {
+      // Calcula quando o próximo candle vai fechar
+      const timeToNextCandle = this.getTimeToNextCandle(this.config.timeframe);
+
+      Logger.info(
+        `⏰ [BOT-${this.botId}] ${symbol}: Próximo candle em ${Math.round(
+          timeToNextCandle / 1000
+        )}s`
+      );
+
+      // Agenda verificação para quando o candle fechar
+      const timeoutId = setTimeout(async () => {
+        await this.checkAndProcessCandle(symbol);
+        // Agenda o próximo recursivamente
+        this.scheduleNextCandle(symbol);
+      }, timeToNextCandle);
+
+      this.intervals.set(symbol, timeoutId);
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] Erro ao agendar candle ${symbol}:`,
+        error.message
+      );
+    }
+  }
+
+  async checkAndProcessCandle(symbol) {
+    try {
+      Logger.info(`🔍 [BOT-${this.botId}] ${symbol}: Processando candle...`);
+
+      // Busca candles da Backpack
+      const klines = await this.markets.getKLines(
+        symbol,
+        this.config.timeframe,
+        250 // Pega 250 para calcular EMA 200
+      );
+
+      if (!klines || klines.length < 200) {
+        Logger.warn(
+          `⚠️ [BOT-${this.botId}] ${symbol}: Histórico insuficiente (${
+            klines?.length || 0
+          }/200)`
+        );
+        return;
+      }
+
+      // Calcula indicadores
+      const indicators = this.calculateIndicators(klines);
+
+      // Detecta sinais
+      const signal = this.detectSignal(symbol, indicators, klines);
+
+      if (signal) {
+        Logger.info(
+          `🎯 [BOT-${this.botId}] ${symbol}: ${signal.type} - ${signal.reason}`
+        );
+        // TODO: Aqui futuramente vai abrir a ordem
+      } else {
+        Logger.info(
+          `⏸️ [BOT-${this.botId}] ${symbol}: Sem sinais (aguardando...)`
+        );
+      }
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] Erro ao processar ${symbol}:`,
+        error.message
+      );
+    }
+  }
+
+  getTimeToNextCandle(timeframe) {
+    const now = Date.now();
+    const intervals = {
+      "1m": 60 * 1000,
+      "5m": 5 * 60 * 1000,
+      "15m": 15 * 60 * 1000,
+      "30m": 30 * 60 * 1000,
+      "1h": 60 * 60 * 1000,
+      "4h": 4 * 60 * 60 * 1000,
+      "1d": 24 * 60 * 60 * 1000,
+    };
+
+    const intervalMs = intervals[timeframe] || 60 * 1000;
+
+    // Calcula quando o próximo candle fecha
+    const nextCandleTime = Math.ceil(now / intervalMs) * intervalMs;
+    const timeToNext = nextCandleTime - now;
+
+    // Adiciona buffer de 2 segundos para garantir que o candle já fechou
+    return timeToNext + 2000;
+  }
+
+  calculateIndicators(klines) {
+    // Extrai closes dos candles
+    const closes = klines.map((k) => parseFloat(k.close));
+
+    // Calcula EMAs
+    const ema9 = this.calculateEMA(closes, 9);
+    const ema21 = this.calculateEMA(closes, 21);
+    const ema200 = this.calculateEMA(closes, 200);
+
+    const lastPrice = closes[closes.length - 1];
+
+    return {
+      ema9: ema9[ema9.length - 1],
+      ema21: ema21[ema21.length - 1],
+      ema200: ema200[ema200.length - 1],
+      lastPrice,
+      prevEma9: ema9[ema9.length - 2],
+      prevEma21: ema21[ema21.length - 2],
+    };
+  }
+
+  calculateEMA(data, period) {
+    const k = 2 / (period + 1);
+    const emaData = [data[0]]; // Primeiro valor = primeira close
+
+    for (let i = 1; i < data.length; i++) {
+      const ema = data[i] * k + emaData[i - 1] * (1 - k);
+      emaData.push(ema);
+    }
+
+    return emaData;
+  }
+
+  detectSignal(symbol, indicators, klines) {
+    const { ema9, ema21, ema200, lastPrice, prevEma9, prevEma21 } = indicators;
+
+    Logger.debug(
+      `📈 [BOT-${this.botId}] ${symbol}: Price=${lastPrice.toFixed(
+        2
+      )}, EMA9=${ema9.toFixed(2)}, EMA21=${ema21.toFixed(
+        2
+      )}, EMA200=${ema200.toFixed(2)}`
+    );
+
+    // Verifica configurações de sinais habilitados
+    const hasEma9_21Enabled = this.config.enableEma9_21Signals;
+    const hasEma200Enabled = this.config.enableEma200TrendSignals;
+
+    // SINAL DE COMPRA: EMA 9/21
+    if (hasEma9_21Enabled && prevEma9 <= prevEma21 && ema9 > ema21) {
+      // Cruzamento para cima
+      if (hasEma200Enabled) {
+        // Se EMA 200 está habilitada, só compra se preço acima da EMA 200
+        if (lastPrice > ema200) {
+          return {
+            type: "🟢 COMPRA",
+            reason: "EMA 9 cruzou EMA 21 para CIMA + Preço acima EMA 200",
+          };
+        } else {
+          Logger.debug(
+            `⏸️ [BOT-${this.botId}] ${symbol}: Cruzamento detectado mas preço ABAIXO da EMA 200 (filtrado)`
+          );
+          return null;
+        }
+      } else {
+        return {
+          type: "🟢 COMPRA",
+          reason: "EMA 9 cruzou EMA 21 para CIMA",
+        };
+      }
+    }
+
+    // SINAL DE VENDA: EMA 9/21
+    if (hasEma9_21Enabled && prevEma9 >= prevEma21 && ema9 < ema21) {
+      // Cruzamento para baixo
+      if (hasEma200Enabled) {
+        // Se EMA 200 está habilitada, só vende se preço abaixo da EMA 200
+        if (lastPrice < ema200) {
+          return {
+            type: "🔴 VENDA",
+            reason: "EMA 9 cruzou EMA 21 para BAIXO + Preço abaixo EMA 200",
+          };
+        } else {
+          Logger.debug(
+            `⏸️ [BOT-${this.botId}] ${symbol}: Cruzamento detectado mas preço ACIMA da EMA 200 (filtrado)`
+          );
+          return null;
+        }
+      } else {
+        return {
+          type: "🔴 VENDA",
+          reason: "EMA 9 cruzou EMA 21 para BAIXO",
+        };
+      }
+    }
+
+    return null;
+  }
+
+  async stop() {
+    if (!this.isRunning) {
+      Logger.warn(`⚠️ [BOT-${this.botId}] Bot já está parado`);
+      return;
+    }
+
+    Logger.info(`🛑 [BOT-${this.botId}] Parando bot "${this.config.botName}"`);
+
+    // Para todos os timeouts
+    for (const [symbol, timeoutId] of this.intervals.entries()) {
+      clearTimeout(timeoutId);
+      Logger.debug(`⏸️ [BOT-${this.botId}] Monitoramento de ${symbol} parado`);
+    }
+
+    this.intervals.clear();
+    this.isRunning = false;
+
+    Logger.info(`✅ [BOT-${this.botId}] Bot parado com sucesso`);
+  }
+}
+
+// Gerenciador global de bots ativos
+class BotManager {
+  constructor() {
+    this.activeBots = new Map(); // Map<botId, BotRunner>
+  }
+
+  async startBot(botConfig, markets) {
+    const botId = botConfig.id;
+
+    if (this.activeBots.has(botId)) {
+      Logger.warn(`⚠️ [BOT_MANAGER] Bot ${botId} já está rodando`);
+      return;
+    }
+
+    const runner = new BotRunner(botConfig, markets);
+    await runner.start();
+    this.activeBots.set(botId, runner);
+
+    Logger.info(`✅ [BOT_MANAGER] Bot ${botId} adicionado aos bots ativos`);
+  }
+
+  async stopBot(botId) {
+    const runner = this.activeBots.get(botId);
+
+    if (!runner) {
+      Logger.warn(`⚠️ [BOT_MANAGER] Bot ${botId} não está rodando`);
+      return;
+    }
+
+    await runner.stop();
+    this.activeBots.delete(botId);
+
+    Logger.info(`✅ [BOT_MANAGER] Bot ${botId} removido dos bots ativos`);
+  }
+
+  isRunning(botId) {
+    return this.activeBots.has(botId);
+  }
+
+  getActiveBotsCount() {
+    return this.activeBots.size;
+  }
+}
+
+// Instância global do BotManager
+const botManager = new BotManager();
+
 const app = express();
 const PORT = process.env.PORT || 3001;
 
@@ -494,12 +803,16 @@ app.post("/api/bot/start", async (req, res) => {
       });
     }
 
-    // Atualiza o status do bot
+    // Atualiza o status do bot no banco
     await ConfigManagerSQLite.updateBotConfigById(botId, {
       ...botConfig,
       status: "running",
       enabled: true,
     });
+
+    // Inicia o bot no BotManager
+    const marketsInstance = new Markets();
+    await botManager.startBot(botConfig, marketsInstance);
 
     res.json({
       success: true,
@@ -508,6 +821,7 @@ app.post("/api/bot/start", async (req, res) => {
     });
   } catch (error) {
     Logger.error(`❌ [API] Erro ao iniciar bot:`, error.message);
+    Logger.error(error.stack);
     res.status(500).json({
       success: false,
       error: error.message,
@@ -539,7 +853,10 @@ app.post("/api/bot/stop", async (req, res) => {
       });
     }
 
-    // Atualiza o status do bot
+    // Para o bot no BotManager
+    await botManager.stopBot(botId);
+
+    // Atualiza o status do bot no banco
     await ConfigManagerSQLite.updateBotConfigById(botId, {
       ...botConfig,
       status: "stopped",
@@ -553,7 +870,8 @@ app.post("/api/bot/stop", async (req, res) => {
     });
   } catch (error) {
     Logger.error(`❌ [API] Erro ao parar bot:`, error.message);
-    res.status(500).json({
+    Logger.error(error.stack);
+    res.json({
       success: false,
       error: error.message,
     });
