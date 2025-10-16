@@ -155,3 +155,4 @@ Se tiver problemas, verifique:
 2. Console do navegador (F12)
 3. Arquivo `.env` configurado corretamente
 4. Dependências instaladas (`npm install`)
+

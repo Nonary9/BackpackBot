@@ -212,66 +212,107 @@ class BotRunner {
   detectSignal(symbol, indicators, klines) {
     const { ema9, ema21, ema200, lastPrice, prevEma9, prevEma21 } = indicators;
 
-    Logger.debug(
-      `📈 [BOT-${this.botId}] ${symbol}: Price=${lastPrice.toFixed(
-        2
-      )}, EMA9=${ema9.toFixed(2)}, EMA21=${ema21.toFixed(
-        2
-      )}, EMA200=${ema200.toFixed(2)}`
-    );
-
     // Verifica configurações de sinais habilitados
     const hasEma9_21Enabled = this.config.enableEma9_21Signals;
     const hasEma200Enabled = this.config.enableEma200TrendSignals;
 
+    // Log detalhado dos indicadores
+    Logger.info(
+      `📈 [BOT-${this.botId}] ${symbol}: Price=$${lastPrice.toFixed(
+        2
+      )} | EMA9=$${ema9.toFixed(2)} | EMA21=$${ema21.toFixed(
+        2
+      )} | EMA200=$${ema200.toFixed(2)}`
+    );
+
+    // Log das configurações ativas
+    Logger.info(
+      `⚙️ [BOT-${this.botId}] ${symbol}: EMA9/21: ${
+        hasEma9_21Enabled ? "✅" : "❌"
+      } | EMA200 Filter: ${hasEma200Enabled ? "✅" : "❌"}`
+    );
+
+    // Verifica relação com EMA 200
+    const priceAboveEma200 = lastPrice > ema200;
+    Logger.info(
+      `🎯 [BOT-${this.botId}] ${symbol}: Preço vs EMA200 → ${
+        priceAboveEma200 ? "🟢 ACIMA (bias LONG)" : "🔴 ABAIXO (bias SHORT)"
+      } (${(((lastPrice - ema200) / ema200) * 100).toFixed(2)}%)`
+    );
+
     // SINAL DE COMPRA: EMA 9/21
     if (hasEma9_21Enabled && prevEma9 <= prevEma21 && ema9 > ema21) {
-      // Cruzamento para cima
+      Logger.info(
+        `🔔 [BOT-${this.botId}] ${symbol}: ⚡ CRUZAMENTO! EMA9 cruzou EMA21 para CIMA`
+      );
+
       if (hasEma200Enabled) {
-        // Se EMA 200 está habilitada, só compra se preço acima da EMA 200
         if (lastPrice > ema200) {
+          Logger.info(
+            `✅ [BOT-${this.botId}] ${symbol}: EMA200 ✅ APROVADA! Preço ACIMA → LONG LIBERADO`
+          );
           return {
-            type: "🟢 COMPRA",
-            reason: "EMA 9 cruzou EMA 21 para CIMA + Preço acima EMA 200",
+            type: "🟢 LONG",
+            reason: "EMA9×EMA21 ↑ + Preço > EMA200 (tendência alta)",
           };
         } else {
-          Logger.debug(
-            `⏸️ [BOT-${this.botId}] ${symbol}: Cruzamento detectado mas preço ABAIXO da EMA 200 (filtrado)`
+          Logger.warn(
+            `❌ [BOT-${
+              this.botId
+            }] ${symbol}: EMA200 ❌ BLOQUEOU! Preço ABAIXO ($${lastPrice.toFixed(
+              2
+            )} < $${ema200.toFixed(2)}) → LONG REJEITADO`
           );
           return null;
         }
       } else {
+        Logger.info(
+          `✅ [BOT-${this.botId}] ${symbol}: EMA200 desabilitada → LONG LIBERADO (sem filtro)`
+        );
         return {
-          type: "🟢 COMPRA",
-          reason: "EMA 9 cruzou EMA 21 para CIMA",
+          type: "🟢 LONG",
+          reason: "EMA9×EMA21 ↑ (sem EMA200)",
         };
       }
     }
 
     // SINAL DE VENDA: EMA 9/21
     if (hasEma9_21Enabled && prevEma9 >= prevEma21 && ema9 < ema21) {
-      // Cruzamento para baixo
+      Logger.info(
+        `🔔 [BOT-${this.botId}] ${symbol}: ⚡ CRUZAMENTO! EMA9 cruzou EMA21 para BAIXO`
+      );
+
       if (hasEma200Enabled) {
-        // Se EMA 200 está habilitada, só vende se preço abaixo da EMA 200
         if (lastPrice < ema200) {
+          Logger.info(
+            `✅ [BOT-${this.botId}] ${symbol}: EMA200 ✅ APROVADA! Preço ABAIXO → SHORT LIBERADO`
+          );
           return {
-            type: "🔴 VENDA",
-            reason: "EMA 9 cruzou EMA 21 para BAIXO + Preço abaixo EMA 200",
+            type: "🔴 SHORT",
+            reason: "EMA9×EMA21 ↓ + Preço < EMA200 (tendência baixa)",
           };
         } else {
-          Logger.debug(
-            `⏸️ [BOT-${this.botId}] ${symbol}: Cruzamento detectado mas preço ACIMA da EMA 200 (filtrado)`
+          Logger.warn(
+            `❌ [BOT-${
+              this.botId
+            }] ${symbol}: EMA200 ❌ BLOQUEOU! Preço ACIMA ($${lastPrice.toFixed(
+              2
+            )} > $${ema200.toFixed(2)}) → SHORT REJEITADO`
           );
           return null;
         }
       } else {
+        Logger.info(
+          `✅ [BOT-${this.botId}] ${symbol}: EMA200 desabilitada → SHORT LIBERADO (sem filtro)`
+        );
         return {
-          type: "🔴 VENDA",
-          reason: "EMA 9 cruzou EMA 21 para BAIXO",
+          type: "🔴 SHORT",
+          reason: "EMA9×EMA21 ↓ (sem EMA200)",
         };
       }
     }
 
+    Logger.debug(`⏸️ [BOT-${this.botId}] ${symbol}: Aguardando cruzamento...`);
     return null;
   }
 

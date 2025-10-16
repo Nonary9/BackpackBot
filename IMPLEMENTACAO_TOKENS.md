@@ -362,3 +362,4 @@ O sistema:
 - `backbot/app-api.js` (linhas 2728-2833)
 - `backbot/src/Backpack/Public/Markets.js`
 - Frontend já estava implementado em `src/components/ConfigModal.tsx`
+
