@@ -33,16 +33,31 @@ const ConfigManagerSQLite = (
 const DatabaseService = (
   await import(`file://${join(backbotDir, "src/Services/DatabaseService.js")}`)
 ).default;
+const Order = (
+  await import(
+    `file://${join(backbotDir, "src/Backpack/Authenticated/Order.js")}`
+  )
+).default;
+const Capital = (
+  await import(
+    `file://${join(backbotDir, "src/Backpack/Authenticated/Capital.js")}`
+  )
+).default;
+const OrdersService = (
+  await import(`file://${join(backbotDir, "src/Services/OrdersService.js")}`)
+).default;
 
 // =====================================================
 // SISTEMA DE EXECUÇÃO DE BOTS
 // =====================================================
 
 class BotRunner {
-  constructor(botConfig, markets) {
+  constructor(botConfig, marketsInstance, marketsData, ordersService) {
     this.botId = botConfig.id;
     this.config = botConfig;
-    this.markets = markets;
+    this.marketsInstance = marketsInstance; // Instância para chamar métodos (getKLines, etc)
+    this.marketsData = marketsData; // Array de dados dos mercados (para buscar decimais)
+    this.ordersService = ordersService;
     this.isRunning = false;
     this.intervals = new Map(); // Map<symbol, timeoutId>
   }
@@ -115,7 +130,7 @@ class BotRunner {
       Logger.info(`🔍 [BOT-${this.botId}] ${symbol}: Processando candle...`);
 
       // Busca candles da Backpack
-      const klines = await this.markets.getKLines(
+      const klines = await this.marketsInstance.getKLines(
         symbol,
         this.config.timeframe,
         250 // Pega 250 para calcular EMA 200
@@ -140,7 +155,8 @@ class BotRunner {
         Logger.info(
           `🎯 [BOT-${this.botId}] ${symbol}: ${signal.type} - ${signal.reason}`
         );
-        // TODO: Aqui futuramente vai abrir a ordem
+        // Executa a ordem
+        await this.executeOrder(signal, symbol, indicators.lastPrice);
       } else {
         Logger.info(
           `⏸️ [BOT-${this.botId}] ${symbol}: Sem sinais (aguardando...)`
@@ -316,6 +332,266 @@ class BotRunner {
     return null;
   }
 
+  async executeOrder(signal, symbol, currentPrice) {
+    try {
+      Logger.info(
+        `💰 [BOT-${this.botId}] ${symbol}: Iniciando execução de ordem ${signal.type}...`
+      );
+
+      // 1. Validar se pode abrir ordem
+      const canOpen = await this.validateCanOpenOrder(symbol);
+      if (!canOpen) {
+        Logger.warn(
+          `⚠️ [BOT-${this.botId}] ${symbol}: Ordem bloqueada por validação`
+        );
+        return;
+      }
+
+      // 2. Buscar balance da conta
+      const collateral = await Capital.getCollateral(
+        null,
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+
+      if (!collateral || !collateral.netEquityAvailable) {
+        Logger.error(
+          `❌ [BOT-${this.botId}] ${symbol}: Não foi possível obter balance da conta`
+        );
+        Logger.error(`Collateral recebido:`, collateral);
+        return;
+      }
+
+      const availableBalance = parseFloat(collateral.netEquityAvailable);
+      Logger.info(
+        `💵 [BOT-${
+          this.botId
+        }] ${symbol}: Balance disponível: $${availableBalance.toFixed(2)}`
+      );
+
+      // 3. Calcular tamanho da posição
+      const positionSize = this.calculatePositionSize(
+        availableBalance,
+        currentPrice,
+        symbol
+      );
+
+      if (!positionSize || positionSize <= 0) {
+        Logger.error(
+          `❌ [BOT-${this.botId}] ${symbol}: Tamanho de posição inválido`
+        );
+        return;
+      }
+
+      Logger.info(
+        `📊 [BOT-${
+          this.botId
+        }] ${symbol}: Tamanho da posição: ${positionSize} (~$${(
+          positionSize * currentPrice
+        ).toFixed(2)})`
+      );
+
+      // 4. Determinar lado da ordem (Buy/Sell)
+      const side = signal.type.includes("LONG") ? "Bid" : "Ask";
+
+      Logger.info(
+        `📤 [BOT-${this.botId}] ${symbol}: Enviando ordem ${side} MARKET para Backpack...`
+      );
+
+      // 5. Enviar ordem para Backpack
+      // Gerar clientId válido (0 a 4294967295) - usando módulo de 1 milhão para evitar colisões
+      const clientId = Math.floor(Date.now() / 1000) % 1000000;
+
+      const orderBody = {
+        orderType: "Market",
+        side: side,
+        symbol: symbol,
+        quantity: positionSize.toString(),
+        timeInForce: "IOC", // Immediate or Cancel
+        selfTradePrevention: "RejectTaker",
+        clientId: clientId,
+      };
+
+      const orderResult = await Order.executeOrder(
+        orderBody,
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+
+      if (!orderResult || orderResult.error || !orderResult.id) {
+        Logger.error(
+          `❌ [BOT-${this.botId}] ${symbol}: Falha ao enviar ordem para Backpack`
+        );
+        if (orderResult?.error) {
+          Logger.error(`❌ Erro da API: ${orderResult.error}`);
+        }
+        Logger.debug(`OrderBody enviado:`, orderBody);
+        Logger.debug(`OrderResult recebido:`, orderResult);
+        return;
+      }
+
+      Logger.info(
+        `✅ [BOT-${this.botId}] ${symbol}: Ordem enviada! ID: ${orderResult.id}`
+      );
+
+      // 6. Calcular Stop Loss e Take Profit
+      const stopLossPrice =
+        side === "Bid"
+          ? currentPrice * (1 - this.config.stopLossPercentage / 100)
+          : currentPrice * (1 + this.config.stopLossPercentage / 100);
+
+      const takeProfitPrice =
+        side === "Bid"
+          ? currentPrice * (1 + this.config.takeProfitPercentage / 100)
+          : currentPrice * (1 - this.config.takeProfitPercentage / 100);
+
+      Logger.info(
+        `🎯 [BOT-${this.botId}] ${symbol}: Stop Loss: $${stopLossPrice.toFixed(
+          2
+        )} (${
+          this.config.stopLossPercentage
+        }%) | Take Profit: $${takeProfitPrice.toFixed(2)} (${
+          this.config.takeProfitPercentage
+        }%)`
+      );
+
+      // 7. Salvar ordem no banco de dados
+      await OrdersService.addOrder({
+        botId: this.botId,
+        symbol: symbol,
+        side: side === "Bid" ? "Buy" : "Sell",
+        quantity: positionSize,
+        price: currentPrice,
+        externalOrderId: orderResult.id,
+        status: "filled",
+        orderType: "Market",
+        stopLoss: stopLossPrice,
+        takeProfit: takeProfitPrice,
+        marginType: "cross",
+      });
+
+      Logger.info(
+        `💾 [BOT-${this.botId}] ${symbol}: Ordem salva no banco de dados`
+      );
+      Logger.info(
+        `🎉 [BOT-${this.botId}] ${symbol}: ORDEM EXECUTADA COM SUCESSO! ${side} ${positionSize} @ $${currentPrice}`
+      );
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] ${symbol}: Erro ao executar ordem:`,
+        error.message
+      );
+      Logger.error(error.stack);
+    }
+  }
+
+  async validateCanOpenOrder(symbol) {
+    try {
+      // 1. Verificar se já tem posição aberta nesse symbol
+      const existingOrders = await OrdersService.getOrdersByBotId(this.botId);
+      const hasOpenPosition = existingOrders.some(
+        (order) => order.symbol === symbol && order.status === "filled"
+      );
+
+      if (hasOpenPosition) {
+        Logger.warn(
+          `⚠️ [BOT-${this.botId}] ${symbol}: Já existe posição aberta neste token`
+        );
+        return false;
+      }
+
+      // 2. Verificar se já atingiu máximo de ordens
+      const openOrdersCount = existingOrders.filter(
+        (order) => order.status === "filled"
+      ).length;
+
+      if (openOrdersCount >= this.config.maxOpenOrders) {
+        Logger.warn(
+          `⚠️ [BOT-${this.botId}] ${symbol}: Máximo de ordens atingido (${openOrdersCount}/${this.config.maxOpenOrders})`
+        );
+        return false;
+      }
+
+      Logger.info(
+        `✅ [BOT-${this.botId}] ${symbol}: Validações OK (${openOrdersCount}/${this.config.maxOpenOrders} ordens abertas)`
+      );
+      return true;
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] ${symbol}: Erro na validação:`,
+        error.message
+      );
+      return false;
+    }
+  }
+
+  calculatePositionSize(availableBalance, currentPrice, symbol) {
+    try {
+      // Calcula capital a ser usado (baseado em capitalPercentage)
+      const capitalToUse =
+        (availableBalance * this.config.capitalPercentage) / 100;
+
+      Logger.info(
+        `💰 [BOT-${this.botId}] Capital a usar: $${capitalToUse.toFixed(2)} (${
+          this.config.capitalPercentage
+        }% de $${availableBalance.toFixed(2)})`
+      );
+
+      // Calcula quantidade baseada no preço atual
+      const quantity = capitalToUse / currentPrice;
+
+      // Buscar informações do mercado para determinar decimais corretos
+      const marketInfo = this.marketsData.find((m) => m.symbol === symbol);
+      const quantityDecimals = marketInfo?.filters?.quantity?.stepSize
+        ? this.getDecimalPlaces(marketInfo.filters.quantity.stepSize)
+        : 4; // Padrão: 4 casas decimais
+
+      Logger.debug(
+        `🔍 [BOT-${this.botId}] ${symbol}: Usando ${quantityDecimals} decimais para quantidade`
+      );
+
+      // Arredonda para o número correto de casas decimais
+      const roundedQuantity = parseFloat(quantity.toFixed(quantityDecimals));
+
+      Logger.info(
+        `📊 [BOT-${
+          this.botId
+        }] Quantidade calculada: ${roundedQuantity} @ $${currentPrice.toFixed(
+          2
+        )}`
+      );
+
+      // Validação: quantidade mínima de $0.01 (evita quantidades muito pequenas)
+      const minValue = 0.01;
+      if (roundedQuantity * currentPrice < minValue) {
+        Logger.warn(
+          `⚠️ [BOT-${this.botId}] Quantidade muito pequena (< $${minValue}). Aumentando para $${minValue}...`
+        );
+        return parseFloat((minValue / currentPrice).toFixed(quantityDecimals));
+      }
+
+      return roundedQuantity;
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] Erro ao calcular posição:`,
+        error.message
+      );
+      return 0;
+    }
+  }
+
+  // Helper: Determinar quantas casas decimais um stepSize tem
+  getDecimalPlaces(stepSize) {
+    const str = stepSize.toString();
+    if (str.includes("e")) {
+      // Notação científica (ex: 1e-8)
+      return parseInt(str.split("e-")[1]) || 8;
+    }
+    // Decimal normal (ex: 0.0001)
+    const match = str.match(/\.(\d+)/);
+    return match ? match[1].length : 0;
+  }
+
   async stop() {
     if (!this.isRunning) {
       Logger.warn(`⚠️ [BOT-${this.botId}] Bot já está parado`);
@@ -343,7 +619,7 @@ class BotManager {
     this.activeBots = new Map(); // Map<botId, BotRunner>
   }
 
-  async startBot(botConfig, markets) {
+  async startBot(botConfig, marketsInstance, marketsData, ordersService) {
     const botId = botConfig.id;
 
     if (this.activeBots.has(botId)) {
@@ -351,7 +627,12 @@ class BotManager {
       return;
     }
 
-    const runner = new BotRunner(botConfig, markets);
+    const runner = new BotRunner(
+      botConfig,
+      marketsInstance,
+      marketsData,
+      ordersService
+    );
     await runner.start();
     this.activeBots.set(botId, runner);
 
@@ -400,6 +681,10 @@ Logger.info(`🔧 [API] Inicializando banco de dados...`);
 const dbService = new DatabaseService();
 await dbService.init();
 ConfigManagerSQLite.initialize(dbService);
+
+// Inicializar OrdersService (método estático)
+OrdersService.dbService = dbService;
+const ordersServiceInstance = new OrdersService(Order, dbService);
 Logger.info(`✅ [API] Banco de dados inicializado com sucesso`);
 
 // =====================================================
@@ -470,13 +755,6 @@ app.post("/api/validate-credentials", async (req, res) => {
     // Testar conectividade com a API da Backpack (igual ao backbot original)
     try {
       Logger.info(`🔑 [VALIDATE] Testando credenciais...`);
-
-      // Importar Capital também
-      const Capital = (
-        await import(
-          `file://${join(backbotDir, "src/Backpack/Authenticated/Capital.js")}`
-        )
-      ).default;
 
       // Buscar Account e Collateral em paralelo (como no backbot original)
       const [accountData, collateralData] = await Promise.all([
@@ -853,7 +1131,15 @@ app.post("/api/bot/start", async (req, res) => {
 
     // Inicia o bot no BotManager
     const marketsInstance = new Markets();
-    await botManager.startBot(botConfig, marketsInstance);
+    const marketsData = await marketsInstance.getMarkets();
+    Logger.debug(`✅ [API] Markets carregados: ${marketsData.length} mercados`);
+
+    await botManager.startBot(
+      botConfig,
+      marketsInstance,
+      marketsData,
+      ordersServiceInstance
+    );
 
     res.json({
       success: true,
@@ -896,6 +1182,11 @@ app.post("/api/bot/stop", async (req, res) => {
 
     // Para o bot no BotManager
     await botManager.stopBot(botId);
+
+    // 🗑️ Limpar todas as ordens salvas deste bot
+    Logger.info(`🗑️ [API] Limpando ordens do bot ${botId}...`);
+    await OrdersService.removeOrdersByBotId(botId);
+    Logger.info(`✅ [API] Ordens do bot ${botId} removidas com sucesso`);
 
     // Atualiza o status do bot no banco
     await ConfigManagerSQLite.updateBotConfigById(botId, {

@@ -250,7 +250,7 @@ export const DashboardPage: React.FC = () => {
 
         // Recarregar lista de bots
         await fetchBots();
-        alert(`Bot "${config.botName}" ${action} com sucesso!`);
+        // alert(`Bot "${config.botName}" ${action} com sucesso!`); // Removido conforme solicitação
       } else {
         setError(response.data.error || `Erro ao ${action} bot`);
       }
