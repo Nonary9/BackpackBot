@@ -11,56 +11,22 @@ dotenv.config();
 // Configurar paths
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const backbotDir = join(__dirname, "backbot");
 
-// Importar módulos do backbot
-const Logger = (
-  await import(`file://${join(backbotDir, "src/Utils/Logger.js")}`)
-).default;
-const Markets = (
-  await import(`file://${join(backbotDir, "src/Backpack/Public/Markets.js")}`)
-).default;
-const Account = (
-  await import(
-    `file://${join(backbotDir, "src/Backpack/Authenticated/Account.js")}`
-  )
-).default;
-const ConfigManagerSQLite = (
-  await import(
-    `file://${join(backbotDir, "src/Config/ConfigManagerSQLite.js")}`
-  )
-).default;
-const DatabaseService = (
-  await import(`file://${join(backbotDir, "src/Services/DatabaseService.js")}`)
-).default;
-const Order = (
-  await import(
-    `file://${join(backbotDir, "src/Backpack/Authenticated/Order.js")}`
-  )
-).default;
-const Capital = (
-  await import(
-    `file://${join(backbotDir, "src/Backpack/Authenticated/Capital.js")}`
-  )
-).default;
-const OrdersService = (
-  await import(`file://${join(backbotDir, "src/Services/OrdersService.js")}`)
-).default;
-const Futures = (
-  await import(
-    `file://${join(backbotDir, "src/Backpack/Authenticated/Futures.js")}`
-  )
-).default;
+// ✅ Importar NOSSOS módulos independentes
+import Logger from "./src/backend/utils/logger.js";
+import BackpackAPI from "./src/backend/services/backpackAPI.js";
+import DatabaseService from "./src/backend/services/database.js";
+import ConfigManagerSQLite from "./src/backend/config/configManager.js";
+import OrdersService from "./src/backend/services/orders.js";
 
 // =====================================================
 // SISTEMA DE EXECUÇÃO DE BOTS
 // =====================================================
 
 class BotRunner {
-  constructor(botConfig, marketsInstance, marketsData, ordersService) {
+  constructor(botConfig, marketsData, ordersService) {
     this.botId = botConfig.id;
     this.config = botConfig;
-    this.marketsInstance = marketsInstance; // Instância para chamar métodos (getKLines, etc)
     this.marketsData = marketsData; // Array de dados dos mercados (para buscar decimais)
     this.ordersService = ordersService;
     this.isRunning = false;
@@ -135,7 +101,7 @@ class BotRunner {
       Logger.info(`🔍 [BOT-${this.botId}] ${symbol}: Processando candle...`);
 
       // Busca candles da Backpack
-      const klines = await this.marketsInstance.getKLines(
+      const klines = await BackpackAPI.getKlines(
         symbol,
         this.config.timeframe,
         250 // Pega 250 para calcular EMA 200
@@ -353,8 +319,7 @@ class BotRunner {
       }
 
       // 2. Buscar balance da conta
-      const collateral = await Capital.getCollateral(
-        null,
+      const collateral = await BackpackAPI.getCollateral(
         this.config.apiKey,
         this.config.apiSecret
       );
@@ -417,7 +382,7 @@ class BotRunner {
         clientId: clientId,
       };
 
-      const orderResult = await Order.executeOrder(
+      const orderResult = await BackpackAPI.executeOrder(
         orderBody,
         this.config.apiKey,
         this.config.apiSecret
@@ -557,7 +522,7 @@ class BotRunner {
       );
       Logger.debug(`📋 [TP] Body:`, tpOrderBody);
 
-      const tpResult = await Order.executeOrder(
+      const tpResult = await BackpackAPI.executeOrder(
         tpOrderBody,
         this.config.apiKey,
         this.config.apiSecret
@@ -611,7 +576,7 @@ class BotRunner {
       );
       Logger.debug(`📋 [SL] Body:`, slOrderBody);
 
-      const slResult = await Order.executeOrder(
+      const slResult = await BackpackAPI.executeOrder(
         slOrderBody,
         this.config.apiKey,
         this.config.apiSecret
@@ -661,7 +626,7 @@ class BotRunner {
         `🔍 [BOT-${this.botId}] ${symbol}: Verificando posições abertas na Backpack...`
       );
 
-      const positions = await Futures.getOpenPositions(
+      const positions = await BackpackAPI.getOpenPositions(
         this.config.apiKey,
         this.config.apiSecret
       );
@@ -813,7 +778,7 @@ class BotManager {
     this.activeBots = new Map(); // Map<botId, BotRunner>
   }
 
-  async startBot(botConfig, marketsInstance, marketsData, ordersService) {
+  async startBot(botConfig, marketsData, ordersService) {
     const botId = botConfig.id;
 
     if (this.activeBots.has(botId)) {
@@ -821,12 +786,7 @@ class BotManager {
       return;
     }
 
-    const runner = new BotRunner(
-      botConfig,
-      marketsInstance,
-      marketsData,
-      ordersService
-    );
+    const runner = new BotRunner(botConfig, marketsData, ordersService);
     await runner.start();
     this.activeBots.set(botId, runner);
 
@@ -868,17 +828,16 @@ app.use(express.json());
 
 // Log de inicialização
 Logger.info(`🚀 [API] Iniciando servidor API na porta ${PORT}`);
-Logger.info(`📁 [API] Diretório backbot: ${backbotDir}`);
 
-// Inicializar banco de dados (igual ao backbot original)
+// Inicializar banco de dados
 Logger.info(`🔧 [API] Inicializando banco de dados...`);
 const dbService = new DatabaseService();
 await dbService.init();
 ConfigManagerSQLite.initialize(dbService);
 
 // Inicializar OrdersService (método estático)
-OrdersService.dbService = dbService;
-const ordersServiceInstance = new OrdersService(Order, dbService);
+OrdersService.initialize(dbService);
+const ordersServiceInstance = OrdersService;
 Logger.info(`✅ [API] Banco de dados inicializado com sucesso`);
 
 // =====================================================
@@ -950,10 +909,10 @@ app.post("/api/validate-credentials", async (req, res) => {
     try {
       Logger.info(`🔑 [VALIDATE] Testando credenciais...`);
 
-      // Buscar Account e Collateral em paralelo (como no backbot original)
+      // Buscar Account e Collateral em paralelo
       const [accountData, collateralData] = await Promise.all([
-        Account.getAccount(null, apiKey, apiSecret),
-        Capital.getCollateral(null, apiKey, apiSecret),
+        BackpackAPI.getAccount(apiKey, apiSecret),
+        BackpackAPI.getCollateral(apiKey, apiSecret),
       ]);
 
       // Validar usando leverageLimit (como no backbot original)
@@ -1022,15 +981,13 @@ app.get("/api/tokens/available", async (req, res) => {
   try {
     Logger.info("🔍 [API] Buscando tokens disponíveis com dados de volume...");
 
-    // Criar instância de Markets
-    const marketsInstance = new Markets();
-    Logger.debug("✅ [API] Instância Markets criada");
-
     // Buscar dados de mercados e tickers em paralelo
     const [markets, tickers] = await Promise.all([
-      marketsInstance.getMarkets(),
-      marketsInstance.getTickers("1d"),
+      BackpackAPI.getMarkets(),
+      BackpackAPI.getTickers(),
     ]);
+
+    Logger.debug("✅ [API] Dados de markets e tickers obtidos");
 
     Logger.debug(
       `📊 [API] Dados recebidos - Markets: ${
@@ -1324,16 +1281,10 @@ app.post("/api/bot/start", async (req, res) => {
     });
 
     // Inicia o bot no BotManager
-    const marketsInstance = new Markets();
-    const marketsData = await marketsInstance.getMarkets();
+    const marketsData = await BackpackAPI.getMarkets();
     Logger.debug(`✅ [API] Markets carregados: ${marketsData.length} mercados`);
 
-    await botManager.startBot(
-      botConfig,
-      marketsInstance,
-      marketsData,
-      ordersServiceInstance
-    );
+    await botManager.startBot(botConfig, marketsData, ordersServiceInstance);
 
     res.json({
       success: true,
