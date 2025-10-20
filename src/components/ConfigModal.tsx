@@ -1008,8 +1008,8 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
                   <Input
                     id="stopLossPercentage"
                     type="number"
-                    min="0.1"
-                    step="0.1"
+                    min="0.01"
+                    step="0.01"
                     placeholder="10"
                     value={config.stopLossPercentage}
                     onChange={(e) =>
@@ -1034,8 +1034,8 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
                   <Input
                     id="takeProfitPercentage"
                     type="number"
-                    min="0.1"
-                    step="0.1"
+                    min="0.01"
+                    step="0.01"
                     placeholder="15"
                     value={config.takeProfitPercentage}
                     onChange={(e) =>

@@ -46,6 +46,11 @@ const Capital = (
 const OrdersService = (
   await import(`file://${join(backbotDir, "src/Services/OrdersService.js")}`)
 ).default;
+const Futures = (
+  await import(
+    `file://${join(backbotDir, "src/Backpack/Authenticated/Futures.js")}`
+  )
+).default;
 
 // =====================================================
 // SISTEMA DE EXECUÇÃO DE BOTS
@@ -476,6 +481,16 @@ class BotRunner {
       Logger.info(
         `🎉 [BOT-${this.botId}] ${symbol}: ORDEM EXECUTADA COM SUCESSO! ${side} ${positionSize} @ $${currentPrice}`
       );
+
+      // 8. Criar ordens de Take Profit e Stop Loss na exchange
+      await this.createTakeProfitAndStopLoss(
+        symbol,
+        side,
+        positionSize,
+        currentPrice,
+        takeProfitPrice,
+        stopLossPrice
+      );
     } catch (error) {
       Logger.error(
         `❌ [BOT-${this.botId}] ${symbol}: Erro ao executar ordem:`,
@@ -485,35 +500,213 @@ class BotRunner {
     }
   }
 
-  async validateCanOpenOrder(symbol) {
+  async createTakeProfitAndStopLoss(
+    symbol,
+    entrySide,
+    quantity,
+    entryPrice,
+    takeProfitPrice,
+    stopLossPrice
+  ) {
     try {
-      // 1. Verificar se já tem posição aberta nesse symbol
-      const existingOrders = await OrdersService.getOrdersByBotId(this.botId);
-      const hasOpenPosition = existingOrders.some(
-        (order) => order.symbol === symbol && order.status === "filled"
+      Logger.info(
+        `🎯 [BOT-${this.botId}] ${symbol}: Criando Take Profit e Stop Loss...`
       );
 
-      if (hasOpenPosition) {
+      // Lado oposto para fechar a posição
+      // Se entrou com Bid (compra), fecha com Ask (venda)
+      // Se entrou com Ask (venda), fecha com Bid (compra)
+      const exitSide = entrySide === "Bid" ? "Ask" : "Bid";
+
+      // Buscar informações do mercado para formatar preços e quantidades
+      const marketInfo = this.marketsData.find((m) => m.symbol === symbol);
+      const priceDecimals = marketInfo?.filters?.price?.tickSize
+        ? this.getDecimalPlaces(marketInfo.filters.price.tickSize)
+        : 2;
+      const quantityDecimals = marketInfo?.filters?.quantity?.stepSize
+        ? this.getDecimalPlaces(marketInfo.filters.quantity.stepSize)
+        : 4;
+
+      const formattedTpPrice = parseFloat(
+        takeProfitPrice.toFixed(priceDecimals)
+      );
+      const formattedSlPrice = parseFloat(stopLossPrice.toFixed(priceDecimals));
+      const formattedQuantity = parseFloat(quantity.toFixed(quantityDecimals));
+
+      Logger.debug(
+        `🔍 [BOT-${this.botId}] ${symbol}: Preço: ${priceDecimals} decimais | Qtd: ${quantityDecimals} decimais`
+      );
+
+      // 1. Criar Take Profit - Ordem LIMIT simples
+      const tpClientId = Math.floor(Date.now() / 1000) % 1000000;
+      const tpOrderBody = {
+        symbol: symbol,
+        side: exitSide,
+        orderType: "Limit",
+        quantity: formattedQuantity.toString(),
+        price: formattedTpPrice.toString(),
+        timeInForce: "GTC",
+        postOnly: false,
+        reduceOnly: true,
+        selfTradePrevention: "RejectTaker",
+        clientId: tpClientId,
+      };
+
+      Logger.info(
+        `📤 [BOT-${this.botId}] ${symbol}: Criando Take Profit LIMIT ${exitSide} @ $${formattedTpPrice}...`
+      );
+      Logger.debug(`📋 [TP] Body:`, tpOrderBody);
+
+      const tpResult = await Order.executeOrder(
+        tpOrderBody,
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+
+      if (tpResult && !tpResult.error && tpResult.id) {
+        Logger.info(
+          `✅ [BOT-${this.botId}] ${symbol}: Take Profit criado! ID: ${tpResult.id}`
+        );
+
+        // Salvar TP no banco
+        await OrdersService.addOrder({
+          botId: this.botId,
+          symbol: symbol,
+          side: exitSide === "Bid" ? "Buy" : "Sell",
+          quantity: formattedQuantity,
+          price: formattedTpPrice,
+          externalOrderId: tpResult.id,
+          status: "pending",
+          orderType: "TakeProfit",
+          marginType: "cross",
+        });
+      } else {
+        Logger.error(
+          `❌ [BOT-${this.botId}] ${symbol}: Falha ao criar Take Profit`
+        );
+        Logger.error(`Erro:`, tpResult?.error || tpResult);
+        Logger.debug(`Body enviado:`, tpOrderBody);
+      }
+
+      // Aguardar 500ms entre as ordens
+      await new Promise((resolve) => setTimeout(resolve, 500));
+
+      // 2. Criar Stop Loss - Ordem STOP MARKET simples
+      const slClientId = Math.floor(Date.now() / 1000) % 1000000;
+      const slOrderBody = {
+        symbol: symbol,
+        side: exitSide,
+        orderType: "Market",
+        quantity: formattedQuantity.toString(),
+        triggerPrice: formattedSlPrice.toString(),
+        triggerQuantity: formattedQuantity.toString(), // Requerido pela API
+        timeInForce: "IOC",
+        reduceOnly: true,
+        selfTradePrevention: "RejectTaker",
+        clientId: slClientId,
+      };
+
+      Logger.info(
+        `📤 [BOT-${this.botId}] ${symbol}: Criando Stop Loss MARKET ${exitSide} @ trigger $${formattedSlPrice}...`
+      );
+      Logger.debug(`📋 [SL] Body:`, slOrderBody);
+
+      const slResult = await Order.executeOrder(
+        slOrderBody,
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+
+      if (slResult && !slResult.error && slResult.id) {
+        Logger.info(
+          `✅ [BOT-${this.botId}] ${symbol}: Stop Loss criado! ID: ${slResult.id}`
+        );
+
+        // Salvar SL no banco
+        await OrdersService.addOrder({
+          botId: this.botId,
+          symbol: symbol,
+          side: exitSide === "Bid" ? "Buy" : "Sell",
+          quantity: formattedQuantity,
+          price: formattedSlPrice,
+          externalOrderId: slResult.id,
+          status: "pending",
+          orderType: "StopLoss",
+          marginType: "cross",
+        });
+      } else {
+        Logger.error(
+          `❌ [BOT-${this.botId}] ${symbol}: Falha ao criar Stop Loss`
+        );
+        Logger.error(`Erro:`, slResult?.error || slResult);
+        Logger.debug(`Body enviado:`, slOrderBody);
+      }
+
+      Logger.info(
+        `🎯 [BOT-${this.botId}] ${symbol}: Sistema TP/SL configurado! TP: $${formattedTpPrice} | SL: $${formattedSlPrice}`
+      );
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] ${symbol}: Erro ao criar TP/SL:`,
+        error.message
+      );
+      Logger.error(error.stack);
+    }
+  }
+
+  async validateCanOpenOrder(symbol) {
+    try {
+      // 1. Buscar posições REAIS abertas na Backpack
+      Logger.debug(
+        `🔍 [BOT-${this.botId}] ${symbol}: Verificando posições abertas na Backpack...`
+      );
+
+      const positions = await Futures.getOpenPositions(
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+
+      if (!positions || !Array.isArray(positions)) {
         Logger.warn(
-          `⚠️ [BOT-${this.botId}] ${symbol}: Já existe posição aberta neste token`
+          `⚠️ [BOT-${this.botId}] ${symbol}: Não foi possível buscar posições da Backpack`
+        );
+        // Se falhar, permite abrir (fail-safe)
+        return true;
+      }
+
+      // 2. Verificar se já tem posição aberta nesse symbol específico
+      const positionInSymbol = positions.find(
+        (pos) =>
+          pos.symbol === symbol && Math.abs(Number(pos.netQuantity || 0)) > 0
+      );
+
+      if (positionInSymbol) {
+        const quantity = Number(positionInSymbol.netQuantity);
+        const side = quantity > 0 ? "LONG" : "SHORT";
+        Logger.warn(
+          `⚠️ [BOT-${
+            this.botId
+          }] ${symbol}: Já existe posição ${side} aberta (qty: ${Math.abs(
+            quantity
+          )})`
         );
         return false;
       }
 
-      // 2. Verificar se já atingiu máximo de ordens
-      const openOrdersCount = existingOrders.filter(
-        (order) => order.status === "filled"
-      ).length;
+      // 3. Verificar se já atingiu máximo de posições abertas (total em todos os símbolos)
+      const activePositions = positions.filter(
+        (pos) => Math.abs(Number(pos.netQuantity || 0)) > 0
+      );
 
-      if (openOrdersCount >= this.config.maxOpenOrders) {
+      if (activePositions.length >= this.config.maxOpenOrders) {
         Logger.warn(
-          `⚠️ [BOT-${this.botId}] ${symbol}: Máximo de ordens atingido (${openOrdersCount}/${this.config.maxOpenOrders})`
+          `⚠️ [BOT-${this.botId}] ${symbol}: Máximo de posições atingido (${activePositions.length}/${this.config.maxOpenOrders})`
         );
         return false;
       }
 
       Logger.info(
-        `✅ [BOT-${this.botId}] ${symbol}: Validações OK (${openOrdersCount}/${this.config.maxOpenOrders} ordens abertas)`
+        `✅ [BOT-${this.botId}] ${symbol}: Validações OK (${activePositions.length}/${this.config.maxOpenOrders} posições abertas na Backpack)`
       );
       return true;
     } catch (error) {
@@ -521,7 +714,8 @@ class BotRunner {
         `❌ [BOT-${this.botId}] ${symbol}: Erro na validação:`,
         error.message
       );
-      return false;
+      // Em caso de erro, permite abrir (fail-safe)
+      return true;
     }
   }
 
