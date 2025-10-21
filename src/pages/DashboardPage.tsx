@@ -24,6 +24,9 @@ interface BotConfig {
   enableEma200TrendSignals?: boolean;
   enableConfluenceMode?: boolean;
   minConfluences?: number;
+  enableTrailingStop?: boolean;
+  trailingStopActivationPercent?: number;
+  trailingStopCallbackPercent?: number;
   status?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -96,7 +99,12 @@ export const DashboardPage: React.FC = () => {
           trailingStopAtrMultiplier: 1.5,
           partialTakeProfitAtrMultiplier: 1.5,
           partialTakeProfitPercentage: 50,
-          enableTrailingStop: false,
+          // Trailing Stop configurado pelo usuário (não sobrescrever!)
+          enableTrailingStop: config.enableTrailingStop ?? false,
+          trailingStopActivationPercent:
+            config.trailingStopActivationPercent ?? 0.5,
+          trailingStopCallbackPercent:
+            config.trailingStopCallbackPercent ?? 0.3,
           trailingStopDistance: 1.5,
           enablePostOnly: true,
           enableMarketFallback: true,
@@ -104,6 +112,13 @@ export const DashboardPage: React.FC = () => {
           enablePendingOrdersMonitor: true,
         },
       };
+
+      console.log("📤 [DashboardPage] Enviando config:", {
+        enableTrailingStop: botData.config.enableTrailingStop,
+        trailingStopActivationPercent:
+          botData.config.trailingStopActivationPercent,
+        trailingStopCallbackPercent: botData.config.trailingStopCallbackPercent,
+      });
 
       let response;
       if (isEditing) {

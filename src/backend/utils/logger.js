@@ -7,7 +7,7 @@ class Logger {
     ERROR: 3,
   };
 
-  static currentLevel = Logger.levels.INFO; // Padrão: INFO
+  static currentLevel = Logger.levels.DEBUG; // Padrão: DEBUG (para debug)
 
   static setLevel(level) {
     this.currentLevel = this.levels[level] || this.levels.INFO;

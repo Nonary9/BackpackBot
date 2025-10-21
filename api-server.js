@@ -1375,6 +1375,11 @@ app.put("/api/configs/:botId", async (req, res) => {
     }
 
     Logger.info(`✏️ [API] Atualizando bot ${botIdNum}...`);
+    Logger.debug(`📝 [API] Dados recebidos:`, {
+      enableTrailingStop: config?.enableTrailingStop,
+      trailingStopActivationPercent: config?.trailingStopActivationPercent,
+      trailingStopCallbackPercent: config?.trailingStopCallbackPercent,
+    });
 
     // Verifica se o bot existe
     const existingConfig = await ConfigManagerSQLite.getBotConfigById(botIdNum);
@@ -1392,6 +1397,13 @@ app.put("/api/configs/:botId", async (req, res) => {
       id: botIdNum,
       strategyName: strategyName || existingConfig.strategyName,
     };
+
+    Logger.debug(`💾 [API] Config após merge:`, {
+      enableTrailingStop: updatedConfig.enableTrailingStop,
+      trailingStopActivationPercent:
+        updatedConfig.trailingStopActivationPercent,
+      trailingStopCallbackPercent: updatedConfig.trailingStopCallbackPercent,
+    });
 
     // Atualiza a configuração
     await ConfigManagerSQLite.updateBotConfigById(botIdNum, updatedConfig);

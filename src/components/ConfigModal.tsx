@@ -24,6 +24,10 @@ interface BotConfig {
   // Configuração de Confluência
   enableConfluenceMode?: boolean;
   minConfluences?: number;
+  // Configuração de Trailing Stop
+  enableTrailingStop?: boolean;
+  trailingStopActivationPercent?: number;
+  trailingStopCallbackPercent?: number;
 }
 
 interface Token {
@@ -67,6 +71,10 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
     // Configuração de Confluência
     enableConfluenceMode: false,
     minConfluences: 2,
+    // Configuração de Trailing Stop
+    enableTrailingStop: false,
+    trailingStopActivationPercent: 0.5,
+    trailingStopCallbackPercent: 0.3,
   });
 
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -147,6 +155,9 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
         takeProfitPercentage: 15,
         maxOpenOrders: 5,
         authorizedTokens: [],
+        enableTrailingStop: false,
+        trailingStopActivationPercent: 0.5,
+        trailingStopCallbackPercent: 0.3,
       });
       setErrors({});
     }
@@ -237,6 +248,12 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
   // Carregar dados do bot quando estiver em modo de edição
   useEffect(() => {
     if (isOpen && editingBot) {
+      console.log("📝 [ConfigModal] Carregando bot para edição:", {
+        enableTrailingStop: editingBot.enableTrailingStop,
+        trailingStopActivationPercent: editingBot.trailingStopActivationPercent,
+        trailingStopCallbackPercent: editingBot.trailingStopCallbackPercent,
+      });
+
       setConfig({
         botName: editingBot.botName || "",
         apiKey: editingBot.apiKey || "",
@@ -247,10 +264,15 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
         takeProfitPercentage: editingBot.takeProfitPercentage || 10,
         maxOpenOrders: editingBot.maxOpenOrders || 5,
         authorizedTokens: editingBot.authorizedTokens || [],
-        enableEma9_21Signals: editingBot.enableEma9_21Signals || false,
-        enableEma200TrendSignals: editingBot.enableEma200TrendSignals || false,
-        enableConfluenceMode: editingBot.enableConfluenceMode || false,
-        minConfluences: editingBot.minConfluences || 2,
+        enableEma9_21Signals: editingBot.enableEma9_21Signals ?? false,
+        enableEma200TrendSignals: editingBot.enableEma200TrendSignals ?? false,
+        enableConfluenceMode: editingBot.enableConfluenceMode ?? false,
+        minConfluences: editingBot.minConfluences ?? 2,
+        enableTrailingStop: editingBot.enableTrailingStop ?? false,
+        trailingStopActivationPercent:
+          editingBot.trailingStopActivationPercent ?? 0.5,
+        trailingStopCallbackPercent:
+          editingBot.trailingStopCallbackPercent ?? 0.3,
       });
     } else if (isOpen && !editingBot) {
       // Reset para valores padrão quando criando novo bot
@@ -268,6 +290,9 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
         enableEma200TrendSignals: false,
         enableConfluenceMode: false,
         minConfluences: 2,
+        enableTrailingStop: false,
+        trailingStopActivationPercent: 0.5,
+        trailingStopCallbackPercent: 0.3,
       });
     }
   }, [isOpen, editingBot]);
@@ -1054,7 +1079,86 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
                     </p>
                   )}
                 </div>
+              </div>
 
+              {/* Trailing Stop Configuration */}
+              <div className="space-y-4 rounded-lg border border-border/50 bg-muted/30 p-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-sm font-semibold">Trailing Stop</h3>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Stop Loss dinâmico que acompanha o preço em movimentos
+                      favoráveis
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className="sr-only peer"
+                      checked={config.enableTrailingStop}
+                      onChange={(e) =>
+                        handleInputChange(
+                          "enableTrailingStop",
+                          e.target.checked
+                        )
+                      }
+                    />
+                    <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-blue-300 dark:peer-focus:ring-blue-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-blue-600"></div>
+                  </label>
+                </div>
+
+                {config.enableTrailingStop && (
+                  <div className="grid grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <Label htmlFor="trailingStopActivationPercent">
+                        Ativação (%)
+                      </Label>
+                      <Input
+                        id="trailingStopActivationPercent"
+                        type="number"
+                        min="0.1"
+                        step="0.1"
+                        placeholder="0.5"
+                        value={config.trailingStopActivationPercent}
+                        onChange={(e) =>
+                          handleInputChange(
+                            "trailingStopActivationPercent",
+                            Number(e.target.value)
+                          )
+                        }
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        Lucro mínimo para ativar o trailing
+                      </p>
+                    </div>
+
+                    <div className="space-y-2">
+                      <Label htmlFor="trailingStopCallbackPercent">
+                        Callback (%)
+                      </Label>
+                      <Input
+                        id="trailingStopCallbackPercent"
+                        type="number"
+                        min="0.1"
+                        step="0.1"
+                        placeholder="0.3"
+                        value={config.trailingStopCallbackPercent}
+                        onChange={(e) =>
+                          handleInputChange(
+                            "trailingStopCallbackPercent",
+                            Number(e.target.value)
+                          )
+                        }
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        Retração permitida antes de fechar
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-4">
                 <div className="space-y-2">
                   <Label htmlFor="maxOpenOrders">Máxima de Ordens Ativas</Label>
                   <Input
