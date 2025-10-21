@@ -89,7 +89,12 @@ class DatabaseService {
           closeQuantity REAL,
           closeType TEXT,
           pnl REAL,
-          pnlPct REAL
+          pnlPct REAL,
+          clientId TEXT,
+          stopLoss REAL,
+          takeProfit REAL,
+          marginType TEXT DEFAULT 'cross',
+          closeReason TEXT
         );
       `);
 
