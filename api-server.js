@@ -309,7 +309,10 @@ class BotRunner {
         `💰 [BOT-${this.botId}] ${symbol}: Iniciando execução de ordem ${signal.type}...`
       );
 
-      // 1. Validar se pode abrir ordem
+      // 1. Verificar e fechar posição oposta (se existir)
+      await this.checkAndCloseOppositePosition(signal, symbol);
+
+      // 2. Validar se pode abrir ordem
       const canOpen = await this.validateCanOpenOrder(symbol);
       if (!canOpen) {
         Logger.warn(
@@ -318,11 +321,11 @@ class BotRunner {
         return;
       }
 
-      // 2. Buscar balance da conta
-      const collateral = await BackpackAPI.getCollateral(
-        this.config.apiKey,
-        this.config.apiSecret
-      );
+      // 2. Buscar balance e alavancagem da conta
+      const [collateral, account] = await Promise.all([
+        BackpackAPI.getCollateral(this.config.apiKey, this.config.apiSecret),
+        BackpackAPI.getAccount(this.config.apiKey, this.config.apiSecret),
+      ]);
 
       if (!collateral || !collateral.netEquityAvailable) {
         Logger.error(
@@ -332,18 +335,28 @@ class BotRunner {
         return;
       }
 
+      if (!account || !account.leverageLimit) {
+        Logger.error(
+          `❌ [BOT-${this.botId}] ${symbol}: Não foi possível obter alavancagem da conta`
+        );
+        return;
+      }
+
       const availableBalance = parseFloat(collateral.netEquityAvailable);
+      const leverage = parseFloat(account.leverageLimit);
+
       Logger.info(
-        `💵 [BOT-${
-          this.botId
-        }] ${symbol}: Balance disponível: $${availableBalance.toFixed(2)}`
+        `💵 [BOT-${this.botId}] ${symbol}: Balance: $${availableBalance.toFixed(
+          2
+        )} | Alavancagem: ${leverage}x`
       );
 
-      // 3. Calcular tamanho da posição
+      // 3. Calcular tamanho da posição (com alavancagem)
       const positionSize = this.calculatePositionSize(
         availableBalance,
         currentPrice,
-        symbol
+        symbol,
+        leverage
       );
 
       if (!positionSize || positionSize <= 0) {
@@ -619,6 +632,201 @@ class BotRunner {
     }
   }
 
+  async checkAndCloseOppositePosition(signal, symbol) {
+    try {
+      Logger.debug(
+        `🔍 [BOT-${this.botId}] ${symbol}: Verificando posição oposta para fechar...`
+      );
+
+      // Buscar posições abertas
+      const positions = await BackpackAPI.getOpenPositions(
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+
+      if (!positions || !Array.isArray(positions)) {
+        Logger.debug(
+          `⚠️ [BOT-${this.botId}] ${symbol}: Não foi possível buscar posições`
+        );
+        return;
+      }
+
+      // Verificar se existe posição nesse símbolo
+      const position = positions.find(
+        (pos) =>
+          pos.symbol === symbol && Math.abs(Number(pos.netQuantity || 0)) > 0
+      );
+
+      if (!position) {
+        Logger.debug(
+          `✅ [BOT-${this.botId}] ${symbol}: Nenhuma posição aberta para fechar`
+        );
+        return;
+      }
+
+      const quantity = Number(position.netQuantity);
+      const positionSide = quantity > 0 ? "LONG" : "SHORT";
+      const signalSide = signal.type.includes("LONG") ? "LONG" : "SHORT";
+
+      // Se a posição é na mesma direção do sinal, não fecha
+      if (positionSide === signalSide) {
+        Logger.debug(
+          `✅ [BOT-${this.botId}] ${symbol}: Posição ${positionSide} alinhada com sinal ${signalSide}`
+        );
+        return;
+      }
+
+      // Posição oposta detectada - precisa fechar!
+      Logger.info(
+        `🔄 [BOT-${
+          this.botId
+        }] ${symbol}: CRUZAMENTO OPOSTO! Fechando ${positionSide} (${Math.abs(
+          quantity
+        )}) para abrir ${signalSide}`
+      );
+
+      // 1. Cancelar ordens TP/SL abertas para evitar fechamentos parciais
+      await this.cancelPendingOrders(symbol);
+
+      // 2. Fechar a posição com ordem Market
+      await this.closePosition(symbol, Math.abs(quantity), positionSide);
+
+      Logger.info(
+        `✅ [BOT-${this.botId}] ${symbol}: Posição ${positionSide} fechada! Pronto para abrir ${signalSide}`
+      );
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] ${symbol}: Erro ao verificar/fechar posição oposta:`,
+        error.message
+      );
+    }
+  }
+
+  async cancelPendingOrders(symbol) {
+    try {
+      Logger.info(
+        `🗑️ [BOT-${this.botId}] ${symbol}: Cancelando ordens TP/SL pendentes...`
+      );
+
+      // Buscar ordens abertas do bot no banco
+      const orders = await OrdersService.getOrdersByBotId(this.botId);
+      const pendingOrders = orders.filter(
+        (order) =>
+          order.symbol === symbol &&
+          order.status === "pending" &&
+          (order.orderType === "TakeProfit" || order.orderType === "StopLoss")
+      );
+
+      if (pendingOrders.length === 0) {
+        Logger.debug(
+          `✅ [BOT-${this.botId}] ${symbol}: Nenhuma ordem pendente para cancelar`
+        );
+        return;
+      }
+
+      // Cancelar cada ordem na exchange
+      for (const order of pendingOrders) {
+        try {
+          await BackpackAPI.cancelOrder(
+            symbol,
+            order.externalOrderId,
+            this.config.apiKey,
+            this.config.apiSecret
+          );
+
+          // Atualizar status no banco
+          await OrdersService.updateOrderStatus(
+            order.externalOrderId,
+            "cancelled",
+            "Cancelled due to opposite crossover"
+          );
+
+          Logger.info(
+            `✅ [BOT-${this.botId}] ${symbol}: Ordem ${order.orderType} cancelada: ${order.externalOrderId}`
+          );
+        } catch (error) {
+          Logger.warn(
+            `⚠️ [BOT-${this.botId}] ${symbol}: Erro ao cancelar ordem ${order.externalOrderId}:`,
+            error.message
+          );
+        }
+      }
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] ${symbol}: Erro ao cancelar ordens:`,
+        error.message
+      );
+    }
+  }
+
+  async closePosition(symbol, quantity, positionSide) {
+    try {
+      // Determinar lado da ordem para fechar (oposto da posição)
+      const closeSide = positionSide === "LONG" ? "Ask" : "Bid";
+
+      Logger.info(
+        `📤 [BOT-${this.botId}] ${symbol}: Enviando ordem ${closeSide} MARKET para fechar ${positionSide}...`
+      );
+
+      // Buscar decimais corretos
+      const marketInfo = this.marketsData.find((m) => m.symbol === symbol);
+      const quantityDecimals = marketInfo?.filters?.quantity?.stepSize
+        ? this.getDecimalPlaces(marketInfo.filters.quantity.stepSize)
+        : 4;
+
+      const formattedQuantity = parseFloat(quantity.toFixed(quantityDecimals));
+
+      const clientId = Math.floor(Date.now() / 1000) % 1000000;
+
+      const orderBody = {
+        orderType: "Market",
+        side: closeSide,
+        symbol: symbol,
+        quantity: formattedQuantity.toString(),
+        timeInForce: "IOC",
+        reduceOnly: true, // Importante: só reduzir posição
+        selfTradePrevention: "RejectTaker",
+        clientId: clientId,
+      };
+
+      const result = await BackpackAPI.executeOrder(
+        orderBody,
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+
+      if (result && !result.error && result.id) {
+        Logger.info(
+          `✅ [BOT-${this.botId}] ${symbol}: Posição ${positionSide} fechada! Order ID: ${result.id}`
+        );
+
+        // Salvar no banco como ordem de fechamento
+        await OrdersService.addOrder({
+          botId: this.botId,
+          symbol: symbol,
+          side: closeSide === "Bid" ? "Buy" : "Sell",
+          quantity: formattedQuantity,
+          price: 0, // Market order - preço será determinado pela exchange
+          externalOrderId: result.id,
+          status: "filled",
+          orderType: "Close",
+          marginType: "cross",
+          closeReason: "Opposite crossover signal",
+        });
+      } else {
+        Logger.error(
+          `❌ [BOT-${this.botId}] ${symbol}: Falha ao fechar posição ${positionSide}`
+        );
+        Logger.error(`Erro:`, result?.error || result);
+      }
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] ${symbol}: Erro ao fechar posição:`,
+        error.message
+      );
+    }
+  }
+
   async validateCanOpenOrder(symbol) {
     try {
       // 1. Buscar posições REAIS abertas na Backpack
@@ -684,20 +892,30 @@ class BotRunner {
     }
   }
 
-  calculatePositionSize(availableBalance, currentPrice, symbol) {
+  calculatePositionSize(availableBalance, currentPrice, symbol, leverage = 1) {
     try {
-      // Calcula capital a ser usado (baseado em capitalPercentage)
-      const capitalToUse =
+      // Calcula capital BASE a ser usado (baseado em capitalPercentage)
+      const capitalBase =
         (availableBalance * this.config.capitalPercentage) / 100;
 
+      // Aplica alavancagem no capital
+      const capitalWithLeverage = capitalBase * leverage;
+
       Logger.info(
-        `💰 [BOT-${this.botId}] Capital a usar: $${capitalToUse.toFixed(2)} (${
+        `💰 [BOT-${this.botId}] Capital base: $${capitalBase.toFixed(2)} (${
           this.config.capitalPercentage
         }% de $${availableBalance.toFixed(2)})`
       );
+      Logger.info(
+        `⚡ [BOT-${
+          this.botId
+        }] Capital com alavancagem ${leverage}x: $${capitalWithLeverage.toFixed(
+          2
+        )}`
+      );
 
-      // Calcula quantidade baseada no preço atual
-      const quantity = capitalToUse / currentPrice;
+      // Calcula quantidade baseada no capital alavancado
+      const quantity = capitalWithLeverage / currentPrice;
 
       // Buscar informações do mercado para determinar decimais corretos
       const marketInfo = this.marketsData.find((m) => m.symbol === symbol);
