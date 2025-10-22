@@ -31,6 +31,7 @@ class BotRunner {
     this.ordersService = ordersService;
     this.isRunning = false;
     this.intervals = new Map(); // Map<symbol, timeoutId>
+    this.trailingStopState = new Map(); // Map<symbol, { entryPrice, maxProfit, isActive, currentStopOrderId }>
   }
 
   async start() {
@@ -132,6 +133,11 @@ class BotRunner {
         Logger.info(
           `⏸️ [BOT-${this.botId}] ${symbol}: Sem sinais (aguardando...)`
         );
+      }
+
+      // Processar Trailing Stop (se habilitado e houver posição aberta)
+      if (this.config.enableTrailingStop) {
+        await this.processTrailingStop(symbol, indicators.lastPrice);
       }
     } catch (error) {
       Logger.error(
@@ -824,6 +830,323 @@ class BotRunner {
         `❌ [BOT-${this.botId}] ${symbol}: Erro ao fechar posição:`,
         error.message
       );
+    }
+  }
+
+  async processTrailingStop(symbol, currentPrice) {
+    try {
+      // 1. Buscar posição aberta nesse símbolo
+      const positions = await BackpackAPI.getOpenPositions(
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+
+      if (!positions || !Array.isArray(positions)) {
+        return;
+      }
+
+      const position = positions.find(
+        (pos) =>
+          pos.symbol === symbol && Math.abs(Number(pos.netQuantity || 0)) > 0
+      );
+
+      if (!position) {
+        // Se não há posição, limpar estado do trailing
+        if (this.trailingStopState.has(symbol)) {
+          Logger.debug(
+            `🧹 [TRAILING] ${symbol}: Posição fechada, limpando estado do trailing`
+          );
+          this.trailingStopState.delete(symbol);
+        }
+        return;
+      }
+
+      const quantity = Number(position.netQuantity);
+      const positionSide = quantity > 0 ? "LONG" : "SHORT";
+      const entryPrice = Number(position.averageEntryPrice);
+
+      // 2. Calcular lucro atual (%)
+      let profitPercent;
+      if (positionSide === "LONG") {
+        profitPercent = ((currentPrice - entryPrice) / entryPrice) * 100;
+      } else {
+        profitPercent = ((entryPrice - currentPrice) / entryPrice) * 100;
+      }
+
+      // 3. Verificar estado do trailing
+      let trailingState = this.trailingStopState.get(symbol);
+
+      if (!trailingState) {
+        // Inicializar estado
+        trailingState = {
+          entryPrice: entryPrice,
+          maxProfit: profitPercent,
+          isActive: false,
+          currentStopOrderId: null,
+          positionSide: positionSide,
+        };
+        this.trailingStopState.set(symbol, trailingState);
+      }
+
+      // 4. Verificar se deve ATIVAR o trailing
+      const activationPercent =
+        this.config.trailingStopActivationPercent || 0.5;
+      const callbackPercent = this.config.trailingStopCallbackPercent || 0.3;
+
+      if (!trailingState.isActive && profitPercent >= activationPercent) {
+        Logger.info(
+          `🎯 [TRAILING] ${symbol}: ATIVADO! Lucro: +${profitPercent.toFixed(
+            2
+          )}% >= ${activationPercent}%`
+        );
+        trailingState.isActive = true;
+        trailingState.maxProfit = profitPercent;
+
+        // Cancelar Stop Loss fixo e criar trailing
+        await this.activateTrailingStop(
+          symbol,
+          entryPrice,
+          currentPrice,
+          positionSide,
+          Math.abs(quantity)
+        );
+        return;
+      }
+
+      // 5. Se trailing está ATIVO, monitorar
+      if (trailingState.isActive) {
+        // Atualizar máximo lucro
+        if (profitPercent > trailingState.maxProfit) {
+          Logger.info(
+            `📈 [TRAILING] ${symbol}: NOVO PICO! ${trailingState.maxProfit.toFixed(
+              2
+            )}% → ${profitPercent.toFixed(2)}%`
+          );
+          trailingState.maxProfit = profitPercent;
+
+          // Atualizar Stop Loss trailing
+          await this.updateTrailingStop(
+            symbol,
+            entryPrice,
+            currentPrice,
+            positionSide,
+            Math.abs(quantity)
+          );
+        }
+
+        // Verificar se retrocedeu além do callback
+        const retracement = trailingState.maxProfit - profitPercent;
+        if (retracement >= callbackPercent) {
+          Logger.info(
+            `🚨 [TRAILING] ${symbol}: CALLBACK ATINGIDO! Retrocedeu ${retracement.toFixed(
+              2
+            )}% (limite: ${callbackPercent}%)`
+          );
+          Logger.info(
+            `📉 [TRAILING] ${symbol}: Fechando posição ${positionSide} (Pico: +${trailingState.maxProfit.toFixed(
+              2
+            )}% | Atual: +${profitPercent.toFixed(2)}%)`
+          );
+
+          // Fechar posição
+          await this.closePosition(symbol, Math.abs(quantity), positionSide);
+          this.trailingStopState.delete(symbol);
+        } else {
+          Logger.debug(
+            `✅ [TRAILING] ${symbol}: OK - Lucro: +${profitPercent.toFixed(
+              2
+            )}% | Pico: +${trailingState.maxProfit.toFixed(
+              2
+            )}% | Retração: ${retracement.toFixed(2)}%/${callbackPercent}%`
+          );
+        }
+      }
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] Erro ao processar trailing stop ${symbol}:`,
+        error.message
+      );
+    }
+  }
+
+  async activateTrailingStop(
+    symbol,
+    entryPrice,
+    currentPrice,
+    positionSide,
+    quantity
+  ) {
+    try {
+      Logger.info(
+        `🔄 [TRAILING] ${symbol}: Cancelando SL fixo e ativando trailing...`
+      );
+
+      // 1. Cancelar Stop Loss fixo
+      await this.cancelPendingOrders(symbol);
+
+      // 2. Calcular novo Stop Loss trailing
+      const callbackPercent = this.config.trailingStopCallbackPercent || 0.3;
+      let newStopPrice;
+
+      if (positionSide === "LONG") {
+        newStopPrice = currentPrice * (1 - callbackPercent / 100);
+      } else {
+        newStopPrice = currentPrice * (1 + callbackPercent / 100);
+      }
+
+      // 3. Criar novo Stop Loss trailing
+      const stopOrderId = await this.createTrailingStopOrder(
+        symbol,
+        newStopPrice,
+        positionSide,
+        quantity
+      );
+
+      // 4. Atualizar estado
+      const state = this.trailingStopState.get(symbol);
+      if (state) {
+        state.currentStopOrderId = stopOrderId;
+      }
+
+      Logger.info(
+        `✅ [TRAILING] ${symbol}: SL trailing criado @ $${newStopPrice.toFixed(
+          2
+        )}`
+      );
+    } catch (error) {
+      Logger.error(
+        `❌ [TRAILING] ${symbol}: Erro ao ativar trailing:`,
+        error.message
+      );
+    }
+  }
+
+  async updateTrailingStop(
+    symbol,
+    entryPrice,
+    currentPrice,
+    positionSide,
+    quantity
+  ) {
+    try {
+      const state = this.trailingStopState.get(symbol);
+      if (!state) return;
+
+      // 1. Cancelar Stop Loss antigo
+      if (state.currentStopOrderId) {
+        try {
+          await BackpackAPI.cancelOrder(
+            symbol,
+            state.currentStopOrderId,
+            this.config.apiKey,
+            this.config.apiSecret
+          );
+          Logger.debug(
+            `🗑️ [TRAILING] ${symbol}: SL antigo cancelado: ${state.currentStopOrderId}`
+          );
+        } catch (error) {
+          Logger.warn(
+            `⚠️ [TRAILING] ${symbol}: Erro ao cancelar SL antigo:`,
+            error.message
+          );
+        }
+      }
+
+      // 2. Calcular novo Stop Loss
+      const callbackPercent = this.config.trailingStopCallbackPercent || 0.3;
+      let newStopPrice;
+
+      if (positionSide === "LONG") {
+        newStopPrice = currentPrice * (1 - callbackPercent / 100);
+      } else {
+        newStopPrice = currentPrice * (1 + callbackPercent / 100);
+      }
+
+      // 3. Criar novo Stop Loss
+      const stopOrderId = await this.createTrailingStopOrder(
+        symbol,
+        newStopPrice,
+        positionSide,
+        quantity
+      );
+
+      state.currentStopOrderId = stopOrderId;
+
+      Logger.info(
+        `🔄 [TRAILING] ${symbol}: SL atualizado → $${newStopPrice.toFixed(2)}`
+      );
+    } catch (error) {
+      Logger.error(
+        `❌ [TRAILING] ${symbol}: Erro ao atualizar trailing:`,
+        error.message
+      );
+    }
+  }
+
+  async createTrailingStopOrder(symbol, stopPrice, positionSide, quantity) {
+    try {
+      const closeSide = positionSide === "LONG" ? "Ask" : "Bid";
+
+      // Buscar decimais corretos
+      const marketInfo = this.marketsData.find((m) => m.symbol === symbol);
+      const priceDecimals = marketInfo?.filters?.price?.tickSize
+        ? this.getDecimalPlaces(marketInfo.filters.price.tickSize)
+        : 2;
+      const quantityDecimals = marketInfo?.filters?.quantity?.stepSize
+        ? this.getDecimalPlaces(marketInfo.filters.quantity.stepSize)
+        : 4;
+
+      const formattedStopPrice = parseFloat(stopPrice.toFixed(priceDecimals));
+      const formattedQuantity = parseFloat(quantity.toFixed(quantityDecimals));
+
+      const clientId = Math.floor(Date.now() / 1000) % 1000000;
+
+      const orderBody = {
+        symbol: symbol,
+        side: closeSide,
+        orderType: "Market",
+        triggerPrice: formattedStopPrice.toString(),
+        triggerQuantity: formattedQuantity.toString(),
+        timeInForce: "IOC",
+        reduceOnly: true,
+        selfTradePrevention: "RejectTaker",
+        clientId: clientId,
+      };
+
+      const result = await BackpackAPI.executeOrder(
+        orderBody,
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+
+      if (result && !result.error && result.id) {
+        // Salvar no banco
+        await OrdersService.addOrder({
+          botId: this.botId,
+          symbol: symbol,
+          side: closeSide === "Bid" ? "Buy" : "Sell",
+          quantity: formattedQuantity,
+          price: formattedStopPrice,
+          externalOrderId: result.id,
+          status: "pending",
+          orderType: "TrailingStop",
+          marginType: "cross",
+        });
+
+        return result.id;
+      } else {
+        Logger.error(
+          `❌ [TRAILING] ${symbol}: Falha ao criar SL trailing`,
+          result?.error || result
+        );
+        return null;
+      }
+    } catch (error) {
+      Logger.error(
+        `❌ [TRAILING] ${symbol}: Erro ao criar ordem trailing:`,
+        error.message
+      );
+      return null;
     }
   }
 
