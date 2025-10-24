@@ -1308,19 +1308,59 @@ class BotRunner {
         return false;
       }
 
-      // 3. Verificar se já atingiu máximo de posições abertas (LIMITADO A 1 para evitar margin issues)
+      // 3. Verificar se já atingiu máximo de posições abertas
       const activePositions = positions.filter(
         (pos) => Math.abs(Number(pos.netQuantity || 0)) > 0
       );
 
-      const maxOpenOrders = Math.min(this.config.maxOpenOrders || 5, 1); // LIMITADO A 1 para evitar margin issues
+      const maxOpenOrders = this.config.maxOpenOrders || 5; // Permitir múltiplas posições
 
       if (activePositions.length >= maxOpenOrders) {
         Logger.warn(
-          `⚠️ [BOT-${this.botId}] ${symbol}: Máximo de posições atingido (${activePositions.length}/${maxOpenOrders}) - Aguardando fechamento para evitar margin issues`
+          `⚠️ [BOT-${this.botId}] ${symbol}: Máximo de posições atingido (${activePositions.length}/${maxOpenOrders})`
         );
         return false;
       }
+
+      // 4. Verificar se há margem suficiente para nova posição
+      const collateral = await BackpackAPI.getCollateral(
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+      if (!collateral || !collateral.netEquityAvailable) {
+        Logger.warn(
+          `⚠️ [BOT-${this.botId}] ${symbol}: Não foi possível obter balance da conta`
+        );
+        return false;
+      }
+
+      const totalBalance = parseFloat(collateral.netEquityAvailable);
+      const requiredMarginPerPosition =
+        (totalBalance * this.config.capitalPercentage) / 100;
+      const totalMarginUsed =
+        activePositions.length * requiredMarginPerPosition;
+      const availableMargin = totalBalance - totalMarginUsed;
+
+      if (requiredMarginPerPosition > availableMargin) {
+        Logger.warn(
+          `⚠️ [BOT-${
+            this.botId
+          }] ${symbol}: Margin insuficiente! Necessário: $${requiredMarginPerPosition.toFixed(
+            2
+          )} | Disponível: $${availableMargin.toFixed(
+            2
+          )} | Total usado: $${totalMarginUsed.toFixed(2)}`
+        );
+        return false;
+      }
+
+      Logger.info(
+        `✅ [BOT-${this.botId}] ${symbol}: Margin OK! Posições: ${
+          activePositions.length
+        }/${maxOpenOrders} | Margin por posição: $${requiredMarginPerPosition.toFixed(
+          2
+        )} | Disponível: $${availableMargin.toFixed(2)}`
+      );
 
       Logger.info(
         `✅ [BOT-${this.botId}] ${symbol}: Validações OK (${activePositions.length}/${maxOpenOrders} posições abertas na Backpack)`
