@@ -120,6 +120,9 @@ class BotRunner {
       // Calcula indicadores
       const indicators = this.calculateIndicators(klines);
 
+      // NOVO: Verifica cruzamento oposto ANTES de aplicar filtros EMA200
+      await this.checkOppositeCrossover(symbol, indicators);
+
       // Detecta sinais
       const signal = this.detectSignal(symbol, indicators, klines);
 
@@ -130,7 +133,7 @@ class BotRunner {
         // Executa a ordem
         await this.executeOrder(signal, symbol, indicators.lastPrice);
       } else {
-        Logger.info(
+        Logger.debug(
           `⏸️ [BOT-${this.botId}] ${symbol}: Sem sinais (aguardando...)`
         );
       }
@@ -348,21 +351,50 @@ class BotRunner {
         return;
       }
 
-      const availableBalance = parseFloat(collateral.netEquityAvailable);
+      const totalBalance = parseFloat(collateral.netEquityAvailable);
       const leverage = parseFloat(account.leverageLimit);
 
       Logger.info(
-        `💵 [BOT-${this.botId}] ${symbol}: Balance: $${availableBalance.toFixed(
+        `💵 [BOT-${
+          this.botId
+        }] ${symbol}: Balance Total: $${totalBalance.toFixed(
           2
         )} | Alavancagem: ${leverage}x`
       );
 
-      // 3. Calcular tamanho da posição (com alavancagem)
+      // 3. Verificar se há margin suficiente (mais rigoroso)
+      const requiredMargin =
+        (totalBalance * this.config.capitalPercentage) / 100;
+      const availableMargin = totalBalance * 0.8; // Usar apenas 80% do balance total para segurança
+
+      if (requiredMargin > availableMargin) {
+        Logger.warn(
+          `⚠️ [BOT-${
+            this.botId
+          }] ${symbol}: Margin insuficiente! Necessário: $${requiredMargin.toFixed(
+            2
+          )} | Disponível: $${availableMargin.toFixed(2)}`
+        );
+        return;
+      }
+
+      // 4. Verificar alavancagem específica do ativo
+      const assetLeverage = await this.getAssetLeverage(symbol);
+      const effectiveLeverage = Math.min(leverage, assetLeverage);
+
+      if (effectiveLeverage < leverage) {
+        Logger.warn(
+          `⚠️ [BOT-${this.botId}] ${symbol}: Alavancagem limitada! Conta: ${leverage}x | Ativo: ${assetLeverage}x | Usando: ${effectiveLeverage}x`
+        );
+      }
+
+      // 5. Calcular tamanho da posição (com alavancagem efetiva)
+      // Usar o balance base para cálculo correto da % configurada
       const positionSize = this.calculatePositionSize(
-        availableBalance,
+        totalBalance, // Balance total (inclui posições abertas)
         currentPrice,
         symbol,
-        leverage
+        effectiveLeverage // Usar alavancagem efetiva do ativo
       );
 
       if (!positionSize || positionSize <= 0) {
@@ -638,10 +670,89 @@ class BotRunner {
     }
   }
 
+  async checkOppositeCrossover(symbol, indicators) {
+    try {
+      const { ema9, ema21, prevEma9, prevEma21 } = indicators;
+
+      // Detecta cruzamentos (independente de filtros)
+      const crossoverUp = prevEma9 <= prevEma21 && ema9 > ema21; // EMA9 cruzou EMA21 para CIMA
+      const crossoverDown = prevEma9 >= prevEma21 && ema9 < ema21; // EMA9 cruzou EMA21 para BAIXO
+
+      if (!crossoverUp && !crossoverDown) {
+        // Sem cruzamento, não faz nada
+        return;
+      }
+
+      // Buscar posições abertas
+      const positions = await BackpackAPI.getOpenPositions(
+        this.config.apiKey,
+        this.config.apiSecret
+      );
+
+      if (!positions || !Array.isArray(positions)) {
+        return;
+      }
+
+      // Verificar se existe posição nesse símbolo
+      const position = positions.find(
+        (pos) =>
+          pos.symbol === symbol && Math.abs(Number(pos.netQuantity || 0)) > 0
+      );
+
+      if (!position) {
+        return; // Sem posição aberta
+      }
+
+      const quantity = Number(position.netQuantity);
+      const positionSide = quantity > 0 ? "LONG" : "SHORT";
+      const crossoverSide = crossoverUp ? "LONG" : "SHORT";
+
+      Logger.info(
+        `📊 [BOT-${
+          this.botId
+        }] ${symbol}: Cruzamento ${crossoverSide} detectado | Posição atual: ${positionSide} (${Math.abs(
+          quantity
+        )})`
+      );
+
+      // Se a posição é na mesma direção do cruzamento, não fecha
+      if (positionSide === crossoverSide) {
+        Logger.info(
+          `✅ [BOT-${this.botId}] ${symbol}: Posição ${positionSide} alinhada com cruzamento ${crossoverSide} - NÃO FECHA`
+        );
+        return;
+      }
+
+      // Posição oposta detectada - precisa fechar!
+      Logger.info(
+        `🔄 [BOT-${
+          this.botId
+        }] ${symbol}: ⚡ CRUZAMENTO OPOSTO! Fechando ${positionSide} (${Math.abs(
+          quantity
+        )}) porque EMA9 cruzou para ${crossoverSide}`
+      );
+
+      // 1. Cancelar ordens TP/SL abertas
+      await this.cancelPendingOrders(symbol);
+
+      // 2. Fechar a posição com ordem Market
+      await this.closePosition(symbol, Math.abs(quantity), positionSide);
+
+      Logger.info(
+        `✅ [BOT-${this.botId}] ${symbol}: Posição ${positionSide} fechada por cruzamento oposto!`
+      );
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] ${symbol}: Erro ao verificar cruzamento oposto:`,
+        error.message
+      );
+    }
+  }
+
   async checkAndCloseOppositePosition(signal, symbol) {
     try {
-      Logger.debug(
-        `🔍 [BOT-${this.botId}] ${symbol}: Verificando posição oposta para fechar...`
+      Logger.info(
+        `🔍 [BOT-${this.botId}] ${symbol}: Verificando posição oposta para fechar... Sinal: ${signal.type}`
       );
 
       // Buscar posições abertas
@@ -674,10 +785,18 @@ class BotRunner {
       const positionSide = quantity > 0 ? "LONG" : "SHORT";
       const signalSide = signal.type.includes("LONG") ? "LONG" : "SHORT";
 
+      Logger.info(
+        `📊 [BOT-${
+          this.botId
+        }] ${symbol}: Posição atual: ${positionSide} (${Math.abs(
+          quantity
+        )}) | Sinal novo: ${signalSide}`
+      );
+
       // Se a posição é na mesma direção do sinal, não fecha
       if (positionSide === signalSide) {
-        Logger.debug(
-          `✅ [BOT-${this.botId}] ${symbol}: Posição ${positionSide} alinhada com sinal ${signalSide}`
+        Logger.info(
+          `✅ [BOT-${this.botId}] ${symbol}: Posição ${positionSide} alinhada com sinal ${signalSide} - NÃO FECHA`
         );
         return;
       }
@@ -1189,20 +1308,22 @@ class BotRunner {
         return false;
       }
 
-      // 3. Verificar se já atingiu máximo de posições abertas (total em todos os símbolos)
+      // 3. Verificar se já atingiu máximo de posições abertas (LIMITADO A 1 para evitar margin issues)
       const activePositions = positions.filter(
         (pos) => Math.abs(Number(pos.netQuantity || 0)) > 0
       );
 
-      if (activePositions.length >= this.config.maxOpenOrders) {
+      const maxOpenOrders = Math.min(this.config.maxOpenOrders || 5, 1); // LIMITADO A 1 para evitar margin issues
+
+      if (activePositions.length >= maxOpenOrders) {
         Logger.warn(
-          `⚠️ [BOT-${this.botId}] ${symbol}: Máximo de posições atingido (${activePositions.length}/${this.config.maxOpenOrders})`
+          `⚠️ [BOT-${this.botId}] ${symbol}: Máximo de posições atingido (${activePositions.length}/${maxOpenOrders}) - Aguardando fechamento para evitar margin issues`
         );
         return false;
       }
 
       Logger.info(
-        `✅ [BOT-${this.botId}] ${symbol}: Validações OK (${activePositions.length}/${this.config.maxOpenOrders} posições abertas na Backpack)`
+        `✅ [BOT-${this.botId}] ${symbol}: Validações OK (${activePositions.length}/${maxOpenOrders} posições abertas na Backpack)`
       );
       return true;
     } catch (error) {
@@ -1215,11 +1336,52 @@ class BotRunner {
     }
   }
 
-  calculatePositionSize(availableBalance, currentPrice, symbol, leverage = 1) {
+  async getAssetLeverage(symbol) {
     try {
-      // Calcula capital BASE a ser usado (baseado em capitalPercentage)
-      const capitalBase =
-        (availableBalance * this.config.capitalPercentage) / 100;
+      // Buscar informações do mercado para verificar alavancagem específica
+      const marketInfo = this.marketsData.find((m) => m.symbol === symbol);
+
+      if (!marketInfo) {
+        Logger.warn(
+          `⚠️ [BOT-${this.botId}] ${symbol}: Informações do mercado não encontradas, usando alavancagem padrão`
+        );
+        return 50; // Alavancagem padrão
+      }
+
+      // Verificar se há limite de alavancagem específico do ativo
+      // Alguns ativos têm alavancagem limitada (ex: SUI = 25x, BTC = 50x)
+      const assetLeverageLimits = {
+        SUI_USDC_PERP: 25,
+        PIPE_USDC_PERP: 10, // ← Alavancagem limitada!
+        W_USDC_PERP: 10, // ← Alavancagem limitada!
+        AERO_USDC_PERP: 5, // ← Alavancagem muito limitada!
+        FLOCK_USDC_PERP: 5, // ← Alavancagem muito limitada!
+        HYPE_USDC_PERP: 10, // ← Alavancagem limitada!
+        BTC_USDC_PERP: 50,
+        ETH_USDC_PERP: 50,
+        SOL_USDC_PERP: 50,
+        BNB_USDC_PERP: 50,
+      };
+
+      const assetLeverage = assetLeverageLimits[symbol] || 50;
+      Logger.debug(
+        `🔍 [BOT-${this.botId}] ${symbol}: Alavancagem específica do ativo: ${assetLeverage}x`
+      );
+
+      return assetLeverage;
+    } catch (error) {
+      Logger.error(
+        `❌ [BOT-${this.botId}] ${symbol}: Erro ao obter alavancagem do ativo:`,
+        error.message
+      );
+      return 50; // Alavancagem padrão em caso de erro
+    }
+  }
+
+  calculatePositionSize(totalBalance, currentPrice, symbol, leverage = 1) {
+    try {
+      // Calcula capital BASE a ser usado (baseado em capitalPercentage do balance total)
+      const capitalBase = (totalBalance * this.config.capitalPercentage) / 100;
 
       // Aplica alavancagem no capital
       const capitalWithLeverage = capitalBase * leverage;
@@ -1227,7 +1389,7 @@ class BotRunner {
       Logger.info(
         `💰 [BOT-${this.botId}] Capital base: $${capitalBase.toFixed(2)} (${
           this.config.capitalPercentage
-        }% de $${availableBalance.toFixed(2)})`
+        }% de $${totalBalance.toFixed(2)})`
       );
       Logger.info(
         `⚡ [BOT-${
@@ -1392,6 +1554,37 @@ app.get("/api/test", (req, res) => {
     message: "API funcionando!",
     timestamp: new Date().toISOString(),
   });
+});
+
+// Endpoint para verificar posições abertas
+app.get("/api/positions", async (req, res) => {
+  try {
+    const config = await ConfigManagerSQLite.getBotConfigById(1);
+    if (!config) {
+      return res.status(400).json({
+        success: false,
+        message: "Configuração do bot não encontrada",
+      });
+    }
+
+    const positions = await BackpackAPI.getOpenPositions(
+      config.apiKey,
+      config.apiSecret
+    );
+
+    res.json({
+      success: true,
+      positions: positions || [],
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    Logger.error("❌ Erro ao buscar posições:", error.message);
+    res.status(500).json({
+      success: false,
+      message: "Erro ao buscar posições",
+      error: error.message,
+    });
+  }
 });
 
 // POST /api/validate-credentials - Valida credenciais da Backpack
