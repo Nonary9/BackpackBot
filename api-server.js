@@ -680,7 +680,7 @@ class BotRunner {
 
       if (!crossoverUp && !crossoverDown) {
         // Sem cruzamento, não faz nada
-        return;
+        return false;
       }
 
       // Buscar posições abertas
@@ -690,7 +690,7 @@ class BotRunner {
       );
 
       if (!positions || !Array.isArray(positions)) {
-        return;
+        return false;
       }
 
       // Verificar se existe posição nesse símbolo
@@ -700,7 +700,7 @@ class BotRunner {
       );
 
       if (!position) {
-        return; // Sem posição aberta
+        return false; // Sem posição aberta
       }
 
       const quantity = Number(position.netQuantity);
@@ -720,7 +720,7 @@ class BotRunner {
         Logger.info(
           `✅ [BOT-${this.botId}] ${symbol}: Posição ${positionSide} alinhada com cruzamento ${crossoverSide} - NÃO FECHA`
         );
-        return;
+        return false;
       }
 
       // Posição oposta detectada - precisa fechar!
