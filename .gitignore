@@ -29,3 +29,21 @@ dist-ssr
 .env.production
 .env.development
 
+# Database files (contém dados pessoais e confidenciais)
+*.db
+*.db-shm
+*.db-wal
+src/backend/persistence/
+bot.db*
+**/bot.db*
+**/*.db
+
+# API Keys and secrets (backup)
+config/keys.json
+config/secrets.json
+*.key
+*.pem
+
+# Build outputs
+build/
+.vite/
