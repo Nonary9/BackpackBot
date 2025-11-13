@@ -419,7 +419,21 @@ class BotRunner {
         `📤 [BOT-${this.botId}] ${symbol}: Enviando ordem ${side} MARKET para Backpack...`
       );
 
-      // 5. Enviar ordem para Backpack
+      // 5. Formatar quantidade com decimais corretos
+      const marketInfo = this.marketsData.find((m) => m.symbol === symbol);
+      const quantityDecimals = marketInfo?.filters?.quantity?.stepSize
+        ? this.getDecimalPlaces(marketInfo.filters.quantity.stepSize)
+        : 4; // Padrão: 4 casas decimais
+
+      const formattedQuantity = parseFloat(
+        positionSize.toFixed(quantityDecimals)
+      );
+
+      Logger.debug(
+        `🔍 [BOT-${this.botId}] ${symbol}: Quantidade formatada: ${formattedQuantity} (${quantityDecimals} decimais)`
+      );
+
+      // 6. Enviar ordem para Backpack
       // Gerar clientId válido (0 a 4294967295) - usando módulo de 1 milhão para evitar colisões
       const clientId = Math.floor(Date.now() / 1000) % 1000000;
 
@@ -427,7 +441,7 @@ class BotRunner {
         orderType: "Market",
         side: side,
         symbol: symbol,
-        quantity: positionSize.toString(),
+        quantity: formattedQuantity.toString(),
         timeInForce: "IOC", // Immediate or Cancel
         selfTradePrevention: "RejectTaker",
         clientId: clientId,
@@ -1388,22 +1402,31 @@ class BotRunner {
         return 50; // Alavancagem padrão
       }
 
-      // Verificar se há limite de alavancagem específico do ativo
-      // Alguns ativos têm alavancagem limitada (ex: SUI = 25x, BTC = 50x)
-      const assetLeverageLimits = {
-        SUI_USDC_PERP: 25,
-        PIPE_USDC_PERP: 10, // ← Alavancagem limitada!
-        W_USDC_PERP: 10, // ← Alavancagem limitada!
-        AERO_USDC_PERP: 5, // ← Alavancagem muito limitada!
-        FLOCK_USDC_PERP: 5, // ← Alavancagem muito limitada!
-        HYPE_USDC_PERP: 10, // ← Alavancagem limitada!
-        BTC_USDC_PERP: 50,
-        ETH_USDC_PERP: 50,
-        SOL_USDC_PERP: 50,
-        BNB_USDC_PERP: 50,
-      };
+      // Categorias de alavancagem por ativo (baseado nos limites da Backpack)
+      const highLeverageTokens = [
+        "BTC_USDC_PERP",
+        "ETH_USDC_PERP",
+        "SOL_USDC_PERP",
+      ]; // 50x
+      const mediumHighLeverageTokens = ["BNB_USDC_PERP"]; // 20x
+      const lowLeverageTokens = [
+        "PUMP_USDC_PERP",
+        "MET_USDC_PERP",
+        "AVNT_USDC_PERP",
+        "2Z_USDC_PERP",
+        "0G_USDC_PERP",
+        "PIPE_USDC_PERP",
+      ]; // 5x
 
-      const assetLeverage = assetLeverageLimits[symbol] || 50;
+      let assetLeverage = 10; // Default: 10x (APT, AERO, FLOCK, W, HYPE, etc)
+
+      if (highLeverageTokens.includes(symbol)) {
+        assetLeverage = 50;
+      } else if (mediumHighLeverageTokens.includes(symbol)) {
+        assetLeverage = 20;
+      } else if (lowLeverageTokens.includes(symbol)) {
+        assetLeverage = 5;
+      }
       Logger.debug(
         `🔍 [BOT-${this.botId}] ${symbol}: Alavancagem específica do ativo: ${assetLeverage}x`
       );
@@ -2028,6 +2051,72 @@ app.delete("/api/configs/:botId", async (req, res) => {
   } catch (error) {
     Logger.error(`❌ [API] Erro ao remover bot:`, error.message);
     Logger.error(error.stack);
+    res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+// GET /api/orders - Busca ordens do banco de dados
+app.get("/api/orders", async (req, res) => {
+  try {
+    const { botId, symbol } = req.query;
+
+    Logger.info(
+      `🔍 [API] Buscando ordens - botId: ${botId}, symbol: ${symbol}`
+    );
+
+    let query = "SELECT * FROM bot_orders WHERE 1=1";
+    const params = [];
+
+    if (botId) {
+      query += " AND botId = ?";
+      params.push(parseInt(botId));
+    }
+
+    if (symbol) {
+      query += " AND symbol = ?";
+      params.push(symbol);
+    }
+
+    query += " ORDER BY timestamp DESC";
+
+    Logger.debug(`📝 [API] Query: ${query} | Params:`, params);
+
+    // Verificar se dbService existe e tem o método getAll
+    if (!dbService || typeof dbService.getAll !== "function") {
+      Logger.error(
+        "❌ [API] dbService não está disponível ou não tem método getAll"
+      );
+      return res.status(500).json({
+        success: false,
+        error: "Serviço de banco de dados não disponível",
+      });
+    }
+
+    const orders = await dbService.getAll(query, params);
+
+    Logger.info(`✅ [API] Total de ordens encontradas: ${orders.length}`);
+
+    // Log das primeiras ordens para debug
+    if (orders.length > 0) {
+      Logger.debug(`📋 [API] Primeira ordem:`, {
+        id: orders[0].id,
+        botId: orders[0].botId,
+        symbol: orders[0].symbol,
+        orderType: orders[0].orderType,
+        status: orders[0].status,
+        closeType: orders[0].closeType,
+      });
+    }
+
+    res.json({
+      success: true,
+      data: orders,
+    });
+  } catch (error) {
+    Logger.error("❌ [API] Erro ao buscar ordens:", error.message);
     res.status(500).json({
       success: false,
       error: error.message,

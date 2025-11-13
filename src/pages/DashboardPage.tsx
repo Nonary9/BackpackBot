@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from "react";
-import { Plus, Bot, Edit, Trash2 } from "lucide-react";
+import { Plus, Bot, Edit, Trash2, FileText } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { ConfigModal } from "../components/ConfigModal";
+import { LogModal } from "../components/LogModal";
 import { ThemeToggle } from "../components/ThemeToggle";
 import axios from "axios";
 
@@ -40,6 +41,8 @@ export const DashboardPage: React.FC = () => {
   const [creating, setCreating] = useState(false);
   const [loadingBots, setLoadingBots] = useState<Record<string, boolean>>({});
   const [editingBot, setEditingBot] = useState<BotConfig | null>(null);
+  const [showLogModal, setShowLogModal] = useState(false);
+  const [selectedLogBot, setSelectedLogBot] = useState<BotConfig | null>(null);
 
   // Carregar bots do backend ao inicializar
   useEffect(() => {
@@ -556,6 +559,25 @@ export const DashboardPage: React.FC = () => {
                         ID: {bot.id || (config as any).id || "N/A"}
                       </p>
                       <div className="flex gap-1 flex-wrap">
+                        {/* Botão de Log */}
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setSelectedLogBot(bot);
+                            setShowLogModal(true);
+                          }}
+                          disabled={
+                            loadingBots[
+                              (bot.id || (config as any).id || "").toString()
+                            ]
+                          }
+                          className="h-6 px-2 text-xs flex items-center gap-1"
+                        >
+                          <FileText className="h-3 w-3" />
+                          Log
+                        </Button>
+
                         {/* Botão de Editar */}
                         <Button
                           variant="outline"
@@ -613,6 +635,23 @@ export const DashboardPage: React.FC = () => {
         isCreating={creating}
         editingBot={editingBot}
       />
+
+      {/* Modal de Logs */}
+      {selectedLogBot && (
+        <LogModal
+          botId={(selectedLogBot as any).id || 0}
+          tokens={
+            (selectedLogBot as any).config?.authorizedTokens ||
+            (selectedLogBot as any).authorizedTokens ||
+            []
+          }
+          isOpen={showLogModal}
+          onClose={() => {
+            setShowLogModal(false);
+            setSelectedLogBot(null);
+          }}
+        />
+      )}
     </div>
   );
 };

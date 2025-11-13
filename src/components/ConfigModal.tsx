@@ -1116,8 +1116,8 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
                       <Input
                         id="trailingStopActivationPercent"
                         type="number"
-                        min="0.1"
-                        step="0.1"
+                        min="0.01"
+                        step="0.01"
                         placeholder="0.5"
                         value={config.trailingStopActivationPercent}
                         onChange={(e) =>
@@ -1139,8 +1139,8 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
                       <Input
                         id="trailingStopCallbackPercent"
                         type="number"
-                        min="0.1"
-                        step="0.1"
+                        min="0.01"
+                        step="0.01"
                         placeholder="0.3"
                         value={config.trailingStopCallbackPercent}
                         onChange={(e) =>
