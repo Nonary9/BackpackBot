@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { X, TrendingUp, TrendingDown } from "lucide-react";
+import { X } from "lucide-react";
 import axios from "axios";
 
 const API_BASE_URL =
@@ -85,13 +85,13 @@ export const LogModal: React.FC<LogModalProps> = ({
           (order: OrderLog) =>
             order.orderType === "Close" ||
             order.orderType === "TakeProfit" ||
-            order.orderType === "StopLoss"
+            order.orderType === "StopLoss",
         );
 
         console.log("✅ [LogModal] Ordens de fechamento:", closeOrders.length);
         console.log(
           "✅ [LogModal] Exemplo de ordem de fechamento:",
-          closeOrders[0]
+          closeOrders[0],
         );
         setLogs(closeOrders);
 
@@ -108,23 +108,23 @@ export const LogModal: React.FC<LogModalProps> = ({
 
   const calculateStats = (orders: OrderLog[]) => {
     const closedOrders = orders.filter(
-      (order) => order.status === "filled" && order.pnl !== undefined
+      (order) => order.status === "filled" && order.pnl !== undefined,
     );
 
     const totalPnl = closedOrders.reduce(
       (sum, order) => sum + (order.pnl || 0),
-      0
+      0,
     );
     const totalPnlPct = closedOrders.reduce(
       (sum, order) => sum + (order.pnlPct || 0),
-      0
+      0,
     );
 
     const winningTrades = closedOrders.filter(
-      (order) => (order.pnl || 0) > 0
+      (order) => (order.pnl || 0) > 0,
     ).length;
     const losingTrades = closedOrders.filter(
-      (order) => (order.pnl || 0) < 0
+      (order) => (order.pnl || 0) < 0,
     ).length;
 
     const winningOrders = closedOrders.filter((order) => (order.pnl || 0) > 0);
